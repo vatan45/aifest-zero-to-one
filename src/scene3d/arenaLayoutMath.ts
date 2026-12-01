@@ -257,12 +257,12 @@ export const CAMERA_PRESETS: CameraPreset[] = [
   },
   {
     id: 'checkin-plaza',
-    label: 'Check-In Plaza, Green Rooms & Med Bay',
+    label: 'Gate A Check-In & Bus Bays',
     shortLabel: 'Check-In Plaza',
     category: 'people-ops',
-    description: 'South arrival apron highlighting Gate B (13 QR lanes), glass VIP Green Rooms, Medical Bay, ambulance & DG yard.',
-    position: cadToWorld(195, 680, 21),
-    target: cadToWorld(165, 520, 3.4),
+    description: 'Single express QR entry at Gate A on the North Wing\'s north-west corner, beside the CU bus bays and the west-facing Academic Block A3 entrance.',
+    position: cadToWorld(-75, 55, 24),
+    target: cadToWorld(95, -125, 4),
     fov: 50,
   },
   {
@@ -426,15 +426,15 @@ export function getEyeLevelViewForPreset(presetId: CameraPresetId): EyeLevelStan
       label: 'Standing beside Zone F Robotics Testing Pit',
     },
     'checkin-plaza': {
-      cadX: 258,
-      cadY: 582,
-      y: HUMAN_EYE_HEIGHT_M + 0.05,
-      yawDeg: 315,
-      pitchDeg: 4,
-      label: 'Standing on South Arrival Plaza at Gate B & Med Bay',
+      cadX: 30,
+      cadY: -42,
+      y: HUMAN_EYE_HEIGHT_M + 0.06,
+      yawDeg: 180,
+      pitchDeg: 3,
+      label: 'Standing in the Gate A entry line beside the bus bays',
     },
     'top-down': {
-      cadX: 92,
+      cadX: 40,
       cadY: 18,
       y: plinthEyeY,
       yawDeg: 180,
@@ -737,10 +737,10 @@ export function generateArenaRoleFigures(tracks: TrackDepartment[]): ArenaRoleFi
     figures.push({ x: wp.x, z: wp.z, rotationY: v * 0.8, role: 'judge' });
   }
 
-  // 5. High-Visibility Event Marshals & Volunteers at Gates A & B, Exits & Robotics Pit
+  // 5. High-Visibility Event Marshals & Volunteers at Gate A (single entry), Exits & Robotics Pit
   const marshalSpots: Array<[number, number]> = [
-    [68, -6], [86, -6], [112, -6], [132, -6], // Gate A
-    [285, 558], [312, 558], [340, 558], [366, 558], // Gate B
+    [14, -6], [30, -6], [50, -6], [66, -6], // Gate A kiosks
+    [2, -32], [72, -32], [2, -50], [72, -50], // Gate A entry-line marshals
     [206, 224], [556, 548], // Exits E1 & E2
     [548, 502], [584, 502], [566, 488], // Robotics Testing Pit safety marshals
     [138, 396], [138, 418], // AV Console security marshals

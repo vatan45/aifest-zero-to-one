@@ -29,6 +29,12 @@ import {
 } from './realismKit';
 import { VenueAssetLibrary, instantiateAsset } from './venueAssets';
 import {
+  GUEST_HOUSE_FLOORS,
+  GUEST_HOUSE_FLOOR_HEIGHT_M,
+  createGuestHouseFacadeTexture,
+  createGuestHouseSignTexture,
+} from './guestHouse';
+import {
   ExplorerAreaConfig,
   ExplorerAreaId,
   buildExplorerAreas,
@@ -153,7 +159,7 @@ export function buildArenaScene(
     sunLight.shadow.mapSize.height = 4096;
     sunLight.shadow.camera.near = 20;
     sunLight.shadow.camera.far = 520;
-    const d = 150;
+    const d = 180;
     sunLight.shadow.camera.left = -d;
     sunLight.shadow.camera.right = d;
     sunLight.shadow.camera.top = d;
@@ -164,7 +170,7 @@ export function buildArenaScene(
     // Residual light in shadow ~ diffuse transmission through the PVC roof membrane & skylight
     sunLight.shadow.intensity = 0.9;
   }
-  sunLight.target.position.set(10, 0, -10);
+  sunLight.target.position.set(5, 0, -35);
   scene.add(sunLight, sunLight.target);
 
   const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.65);
@@ -448,12 +454,17 @@ export function buildArenaScene(
   }
   // South Arrival Avenue & Check-In Plaza Apron
   const southRoad = addRoad(260, 610, 260, 42);
-  markRoad(southRoad, cadToWorld(325, 0, 0).x - cadToWorld(260, 0, 0).x);
+  markRoad(southRoad);
   // North Entry Access Road (Gate A)
   const northRoad = addRoad(100, -52, 92, 32);
-  markRoad(northRoad, 0);
+  markRoad(northRoad);
+  // Zebra crossing from the bus bays straight across the bus lane to the Gate A arrival plaza
+  const gateCrossZ = cadToWorld(0, -27, 0).z;
+  for (let cx = -15.5; cx <= 15.5; cx += 1.0) {
+    paintLine(busRoad.pos.x + cx, gateCrossZ, 0.5, 4.2);
+  }
 
-  // Interlocking-paver arrival plazas outside Gate A (north) and Gate B (south)
+  // Interlocking-paver arrival plaza outside the single entry, Gate A
   const addPlaza = (cadX: number, cadY: number, w: number, d: number) => {
     const pos = cadToWorld(cadX, cadY, 0.03);
     const plaza = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.06, d)), matPlazaPavers);
@@ -463,8 +474,8 @@ export function buildArenaScene(
     applyWorldUVs(plaza, 3.2, lightmapBounds);
     groundMeshes.push(plaza);
   };
-  addPlaza(100, -22, 46, 9);
-  addPlaza(325, 575, 54, 11);
+  // Single arrival plaza at Gate A (north-west corner of the North Wing, beside the bus bays)
+  addPlaza(50, -24, 30, 12);
 
   // ---------------------------------------------------------------------------
   // 4. EXACT 1:1 L-SHAPED BUS PARKING ARENA PLINTH & PROMENADES
@@ -953,11 +964,14 @@ export function buildArenaScene(
     return g;
   };
 
-  // 5A. HERO LANDMARK #1 — Chandigarh University Academic Block A3 (Primary North Venue Backdrop)
-  // Positioned directly behind Bus Parking A3 / Entry Gate A facing South (+Z) across the entire arena!
-  const northBlockCenter = cadToWorld(146, -152, 0);
+  // 5A. HERO LANDMARK #1 — Chandigarh University Academic Block A3
+  // Long side runs North–South over the north-east of the North Wing; its main entrance (portico,
+  // grand steps, palms, CU signage) faces West toward the bus bays and the Gate A arrival plaza.
+  const A3_LENGTH_M = 96;
+  const a3SouthEndZ = cadToWorld(0, -109, 0).z;
+  const a3CenterX = cadToWorld(194, 0, 0).x;
   const cuNorthHeroBlock = buildCuAcademicBlockA3({
-    width: 96,
+    width: A3_LENGTH_M,
     depth: 26,
     height: 27,
     includeCafeAndSidePortico: true,
@@ -969,40 +983,179 @@ export function buildArenaScene(
     plaqueHeight: 3.4,
   });
   cuNorthHeroBlock.name = 'ChandigarhUniversityAcademicBlockA3_North';
-  cuNorthHeroBlock.position.set(northBlockCenter.x, 0, northBlockCenter.z);
+  // Local +X (length) -> world +Z (south), local +Z (front) -> world -X (west)
+  cuNorthHeroBlock.rotation.y = -Math.PI / 2;
+  cuNorthHeroBlock.position.set(a3CenterX, 0, a3SouthEndZ - A3_LENGTH_M / 2);
   root.add(cuNorthHeroBlock);
 
-  // 5B. HERO LANDMARK #2 — Adjacent East Academic Block A3 Wing (140 × 170 ft CAD footprint)
-  // Rotated -PI/2 so its ornate main facade faces West (-X) directly into Central Arena (Zone D UIE / CSE)
-  // AND its secondary rooftop sign & A3 badge face South (+Z) toward Hardware Pit & Master Aerial!
-  const bCenter = cadToWorld(520, 385, 0);
-  const bSize = cadSizeToWorld(140, 170);
-  const cuEastHeroWing = buildCuAcademicBlockA3({
-    width: bSize.d, // 51.8m along North-South axis (becomes local X after -PI/2 rotation)
-    depth: bSize.w, // 42.7m along East-West axis (becomes local Z after -PI/2 rotation)
-    height: 24.5,
-    includeCafeAndSidePortico: false,
-    includeFrontPalms: false,
-    includeSecondarySideSign: true,
-    roofSignWidth: 34,
-    roofSignHeight: 5.8,
-    plaqueWidth: 14.5,
-    plaqueHeight: 2.7,
-  });
-  cuEastHeroWing.name = 'ChandigarhUniversityAcademicBlockA3_East';
-  cuEastHeroWing.position.set(bCenter.x, 0, bCenter.z);
-  cuEastHeroWing.rotation.y = -Math.PI / 2;
+  // 5B. CHANDIGARH UNIVERSITY GUEST HOUSE — 3 floors in the 140 × 170 ft notch east of Zone D,
+  // main entrance porch on the north side, rooftop services and solar array.
+  const ghCenter = cadToWorld(520, 385, 0);
+  const ghSize = cadSizeToWorld(140, 170); // w = 42.7 m (E–W), d = 51.8 m (N–S)
+  const GH_PLINTH_M = 0.6;
+  const ghBodyH = GUEST_HOUSE_FLOORS * GUEST_HOUSE_FLOOR_HEIGHT_M;
+  const ghRoofY = GH_PLINTH_M + ghBodyH;
+  const guestHouse = new THREE.Group();
+  guestHouse.name = 'ChandigarhUniversityGuestHouse';
+  guestHouse.position.set(ghCenter.x, 0, ghCenter.z);
 
-  // Visible 3-Phase Industrial Power Transformer & Conduit entering Zone F Robotics (South side of East Wing)
+  const ghFacadeEW = createGuestHouseFacadeTexture(ghSize.d, 71, maxAniso);
+  const ghFacadeNS = createGuestHouseFacadeTexture(ghSize.w, 83, maxAniso);
+  const ghSignTex = createGuestHouseSignTexture(maxAniso);
+  extraTextures.push(ghFacadeEW, ghFacadeNS, ghSignTex);
+  const matGhEW = createFacadeMaterial(ghFacadeEW, 71);
+  const matGhNS = createFacadeMaterial(ghFacadeNS, 83);
+  const matGhTrim = trackMat(new THREE.MeshStandardMaterial({ color: 0xe6ddcd, roughness: 0.8, metalness: 0 }));
+  const matGhAccent = trackMat(new THREE.MeshStandardMaterial({ color: 0xa4543e, roughness: 0.75, metalness: 0 }));
+  const matGhSign = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: ghSignTex,
+      emissive: 0xffffff,
+      emissiveMap: ghSignTex,
+      emissiveIntensity: 0.3,
+      roughness: 0.35,
+    })
+  );
+  const matSolar = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1b2a48, roughness: 0.18, metalness: 0.35 })
+  );
+
+  const ghBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(ghSize.w, ghBodyH, ghSize.d)), [
+    matGhEW,
+    matGhEW,
+    matRoofConcrete,
+    matRoofConcrete,
+    matGhNS,
+    matGhNS,
+  ]);
+  ghBody.position.y = GH_PLINTH_M + ghBodyH / 2;
+  ghBody.castShadow = !isSoftwareGl;
+  ghBody.receiveShadow = true;
+  guestHouse.add(ghBody);
+
+  const ghPlinth = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(ghSize.w + 0.8, GH_PLINTH_M, ghSize.d + 0.8)), matKerb);
+  ghPlinth.position.y = GH_PLINTH_M / 2;
+  ghPlinth.receiveShadow = true;
+  guestHouse.add(ghPlinth);
+
+  // Parapet with terracotta coping
+  const ring = (y: number, h: number, t: number, out: number, mat: THREE.Material) => {
+    const ns = trackGeo(new THREE.BoxGeometry(ghSize.w + out * 2, h, t));
+    const ew = trackGeo(new THREE.BoxGeometry(t, h, ghSize.d + out * 2 - t * 2));
+    for (const sz of [-1, 1]) {
+      const m = new THREE.Mesh(ns, mat);
+      m.position.set(0, y, sz * (ghSize.d / 2 + out - t / 2));
+      m.castShadow = !isSoftwareGl;
+      guestHouse.add(m);
+    }
+    for (const sx of [-1, 1]) {
+      const m = new THREE.Mesh(ew, mat);
+      m.position.set(sx * (ghSize.w / 2 + out - t / 2), y, 0);
+      m.castShadow = !isSoftwareGl;
+      guestHouse.add(m);
+    }
+  };
+  ring(ghRoofY + 0.5, 1.0, 0.25, 0, matGhTrim);
+  ring(ghRoofY + 1.04, 0.08, 0.36, 0.05, matGhAccent);
+  // Chajja sunshades above each floor's windows + exposed floor-slab bands
+  for (let f = 0; f < GUEST_HOUSE_FLOORS; f++) {
+    const floorBase = GH_PLINTH_M + f * GUEST_HOUSE_FLOOR_HEIGHT_M;
+    ring(floorBase + 2.42, 0.09, 0.6, 0.6, matGhTrim);
+    if (f > 0) ring(floorBase + 0.14, 0.28, 0.12, 0.06, matGhTrim);
+  }
+
+  // North entrance porch: canopy slab, columns, steps, glazed lobby and illuminated sign
+  const porchZ = -ghSize.d / 2;
+  const canopy = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(12, 0.38, 4.6)), matGhTrim);
+  canopy.position.set(0, GH_PLINTH_M + 3.35, porchZ - 2.3);
+  canopy.castShadow = !isSoftwareGl;
+  guestHouse.add(canopy);
+  for (const cx of [-5.3, 5.3]) {
+    const col = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.24, 0.24, 3.35, 14)), matGhTrim);
+    col.position.set(cx, GH_PLINTH_M + 1.675, porchZ - 4.2);
+    col.castShadow = !isSoftwareGl;
+    guestHouse.add(col);
+  }
+  for (let st = 0; st < 3; st++) {
+    const step = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(9, 0.2, 0.9)), matKerb);
+    step.position.set(0, GH_PLINTH_M - 0.1 - st * 0.2, porchZ - 4.8 - st * 0.9);
+    step.receiveShadow = true;
+    guestHouse.add(step);
+  }
+  const lobbyGlass = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.4, 2.8, 0.12)), matGlassCabin);
+  lobbyGlass.position.set(0, GH_PLINTH_M + 1.4, porchZ - 0.08);
+  const lobbyGlow = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(6.2, 2.7)), matCuLobbyGlow);
+  lobbyGlow.rotation.y = Math.PI;
+  lobbyGlow.position.set(0, GH_PLINTH_M + 1.4, porchZ + 0.02);
+  guestHouse.add(lobbyGlow, lobbyGlass);
+  const porchSign = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(9.2, 1.1, 0.14)), [
+    matDarkSteel,
+    matDarkSteel,
+    matDarkSteel,
+    matDarkSteel,
+    matDarkSteel,
+    matGhSign,
+  ]);
+  porchSign.position.set(0, GH_PLINTH_M + 4.12, porchZ - 4.55);
+  guestHouse.add(porchSign);
+
+  // Rooftop: stair/lift mumty, black Sintex water tanks on a stand, AC units, solar array, sign
+  const mumty = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7, 3, 5.5)), matGhTrim);
+  mumty.position.set(ghSize.w * 0.22, ghRoofY + 1.5, -ghSize.d * 0.18);
+  mumty.castShadow = !isSoftwareGl;
+  guestHouse.add(mumty);
+  const tankStand = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.5, 0.25, 2.6)), matDarkSteel);
+  tankStand.position.set(ghSize.w * 0.22, ghRoofY + 3.15, -ghSize.d * 0.18);
+  guestHouse.add(tankStand);
+  for (let t = 0; t < 4; t++) {
+    const tank = new THREE.Mesh(tankGeo, matCuTankBlack);
+    tank.position.set(ghSize.w * 0.22 - 2.7 + t * 1.8, ghRoofY + 4.28, -ghSize.d * 0.18);
+    tank.castShadow = !isSoftwareGl;
+    guestHouse.add(tank);
+  }
+  const acGeo = trackGeo(new THREE.BoxGeometry(1.0, 0.75, 0.42));
+  for (let a = 0; a < 6; a++) {
+    const ac = new THREE.Mesh(acGeo, matCounterWhite);
+    ac.position.set(ghSize.w * 0.3 + (a % 3) * 1.4, ghRoofY + 0.38, ghSize.d * 0.12 + Math.floor(a / 3) * 1.6);
+    guestHouse.add(ac);
+  }
+  const solarGeo = trackGeo(new THREE.BoxGeometry(1.0, 0.04, 1.95));
+  for (let row = 0; row < 4; row++) {
+    for (let k = 0; k < 9; k++) {
+      const panel = new THREE.Mesh(solarGeo, matSolar);
+      panel.position.set(-ghSize.w * 0.36 + k * 1.15, ghRoofY + 0.75, -ghSize.d * 0.25 + row * 3.4);
+      panel.rotation.x = 0.36; // tilted ~20° toward the southern sun
+      panel.castShadow = !isSoftwareGl;
+      guestHouse.add(panel);
+    }
+  }
+  const roofSignGH = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(20, 3.75, 0.3)), [
+    matDarkSteel,
+    matDarkSteel,
+    matDarkSteel,
+    matDarkSteel,
+    matGhSign,
+    matDarkSteel,
+  ]);
+  roofSignGH.position.set(-ghSize.w * 0.08, ghRoofY + 3.4, ghSize.d / 2 - 1.2);
+  guestHouse.add(roofSignGH);
+  for (const sx of [-7, 0, 7]) {
+    const post = new THREE.Mesh(stanchionGeo, matDarkSteel);
+    post.position.set(-ghSize.w * 0.08 + sx, ghRoofY + 1.6, ghSize.d / 2 - 1.2);
+    guestHouse.add(post);
+  }
+
+  // Visible 3-Phase Industrial Power Transformer feeding Zone F Robotics (south side of the guest house)
   const transformer = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(4.2, 2.8, 2.6)),
-    trackMat(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.45, metalness: 0.5 }))
+    trackMat(new THREE.MeshStandardMaterial({ color: 0xc23b32, roughness: 0.45, metalness: 0.5 }))
   );
-  // In local coords rotated -PI/2 around Y, local +X maps to world +Z (South toward Zone F Robotics)
-  transformer.position.set(bSize.d / 2 + 1.4, 1.4, -6);
-  cuEastHeroWing.add(transformer);
+  transformer.position.set(6, 1.4, ghSize.d / 2 + 1.4);
+  transformer.castShadow = !isSoftwareGl;
+  guestHouse.add(transformer);
 
-  root.add(cuEastHeroWing);
+  root.add(guestHouse);
 
   // ---------------------------------------------------------------------------
   // 6. HERO COMPOSITE 45° DUAL-WING ZERO TO ONE CENTER STAGE (12+ PARTS)
@@ -2483,8 +2636,8 @@ export function buildArenaScene(
     root.add(grp);
   };
 
-  addCheckInArch(100, -14, 24, 12, textures.gateASign);
-  addCheckInArch(325, 566, 28, 13, textures.gateBSign);
+  // One entry only: Gate A at the North Wing's north-west corner, next to the CU bus bays
+  addCheckInArch(40, -14, 24, 12, textures.gateASign);
 
   // ---------------------------------------------------------------------------
   // 15. DUAL-WING STAGE SIGHTLINE RAYS OVERLAY (TOGGLEABLE)
@@ -2600,8 +2753,8 @@ export function buildArenaScene(
     treeCoords.push([-108, gy, 0.95 + ((gy % 5) / 10)]);
   }
   for (let gx = -80; gx <= 590; gx += 52) {
-    // Leave Academic Block A3's grand front plaza & palm promenade unobstructed
-    if (gx >= -45 && gx <= 325) continue;
+    // Keep the bus lane, Gate A arrival plaza and Academic Block A3 forecourt clear
+    if (gx >= -100 && gx <= 325) continue;
     treeCoords.push([gx, -96, 1.0 + ((Math.abs(gx) % 5) / 12)]);
   }
 
@@ -2753,10 +2906,13 @@ export function buildArenaScene(
   // Queued Arriving Builders lined up outside Express QR Gates A & B
   const queuePoints: Array<[number, number]> = [];
   for (let lane = 0; lane < 8; lane++) {
-    for (let row = 0; row < 3; row++) {
-      queuePoints.push([68 + lane * 9, -25 - row * 6]); // Gate A queue
-      queuePoints.push([286 + lane * 11, 578 + row * 6]); // Gate B queue
+    for (let row = 0; row < 5; row++) {
+      queuePoints.push([6 + lane * 8, -27 - row * 5]); // Gate A entry line
     }
+  }
+  // Builders stepping off the buses and crossing toward the entry line
+  for (const [qx, qy] of [[-14, -22], [-8, -30], [-20, -34], [-4, -40], [-26, -26], [-12, -46]] as Array<[number, number]>) {
+    queuePoints.push([qx, qy]);
   }
   const qTorsoInst = new THREE.InstancedMesh(standTorsoGeo, matBuilderTorso, queuePoints.length);
   const qHeadInst = new THREE.InstancedMesh(standHeadGeo, matBuilderHead, queuePoints.length);
@@ -3274,7 +3430,7 @@ export function buildArenaScene(
   pools.push({ x: spill.x, z: spill.z, radius: 30, color: 0x7ee8da, strength: 0.32 });
   pools.push({ x: spill.x - 6, z: spill.z + 6, radius: 18, color: 0x9ab8ff, strength: 0.22 });
   lampWorld.forEach((l) => pools.push({ x: l.x, z: l.z, radius: 10, color: 0xffc27a, strength: 0.85 }));
-  for (const [gx, gy] of [[100, -14], [325, 566]] as Array<[number, number]>) {
+  for (const [gx, gy] of [[40, -14]] as Array<[number, number]>) {
     const w = cadToWorld(gx, gy, 0);
     pools.push({ x: w.x, z: w.z, radius: 16, color: 0xf3f7ff, strength: 0.55 });
   }
@@ -3615,6 +3771,7 @@ export function buildArenaScene(
     });
     matCuConcreteWhite.emissiveIntensity = isNight ? 0.02 : 0;
     matCuRoofSign.emissiveIntensity = isNight ? 1.6 : isGolden ? 0.7 : 0.3;
+    matGhSign.emissiveIntensity = isNight ? 1.4 : isGolden ? 0.5 : 0.25;
     matCuA3Plaque.emissiveIntensity = isNight ? 0.9 : isGolden ? 0.36 : 0.12;
     matCuMural.emissiveIntensity = isNight ? 0.25 : 0;
     matCuCafeSign.emissiveIntensity = isNight ? 1.2 : isGolden ? 0.4 : 0.1;
