@@ -13,21 +13,7 @@ import {
   generateArenaRoleFigures,
   generateWorldPods,
 } from './arenaLayoutMath';
-import { ProceduralTexturePack } from './proceduralTextures';
-import { createSkyEnvironment } from './skyEnvironment';
-import {
-  LightPool,
-  addMacroVariation,
-  applyWorldUVs,
-  createBoxTrussGeometry,
-  createIBeamGeometry,
-  createLightPoolMap,
-  createVolumetricBeamMaterial,
-  deriveFacadeMaps,
-  loadMacroVariation,
-  loadPbrSet,
-} from './realismKit';
-import { VenueAssetLibrary, instantiateAsset } from './venueAssets';
+import { ProceduralTexturePack, createSkyGradientTexture } from './proceduralTextures';
 import {
   ExplorerAreaConfig,
   ExplorerAreaId,
@@ -58,16 +44,7 @@ export interface ArenaSceneHandles {
     elapsedSec: number,
     instant?: boolean
   ) => void;
-  /** Swaps procedural placeholders for the Blender-built crowd, furniture, trees and buses. */
-  attachVenueAssets: (lib: VenueAssetLibrary) => void;
-  /** Re-renders the (static, on-demand) sun shadow map at the given resolution. */
-  setShadowMapSize: (size: number) => void;
   dispose: () => void;
-}
-
-export interface ArenaSceneOptions {
-  /** Called whenever an async resource (texture, HDRI) finishes loading and a re-render is needed. */
-  onAsyncChange?: () => void;
 }
 
 /**
@@ -105,13 +82,8 @@ export function buildArenaScene(
   renderer: THREE.WebGLRenderer,
   tracks: TrackDepartment[],
   textures: ProceduralTexturePack,
-  isSoftwareGl: boolean,
-  options: ArenaSceneOptions = {}
+  isSoftwareGl: boolean
 ): ArenaSceneHandles {
-  const notifyAsync = () => {
-    renderer.shadowMap.needsUpdate = true;
-    options.onAsyncChange?.();
-  };
   const root = new THREE.Group();
   root.name = 'ZeroToOneArenaRoot';
   scene.add(root);
@@ -134,176 +106,113 @@ export function buildArenaScene(
   // ---------------------------------------------------------------------------
   // 1. SKY DOME & THREE-POINT ARCHITECTURAL LIGHTING RIG
   // ---------------------------------------------------------------------------
-  // Physically based Preetham sky (clouds by day, stars/moon/light-pollution at night) + HDRI IBL
-  const skyEnv = createSkyEnvironment(scene, renderer, notifyAsync);
+  const skyMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: textures.skyGradient,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+    })
+  );
+  const skyDome = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(480, 24, 16)), skyMat);
+  skyDome.name = 'SkyDome';
+  scene.add(skyDome);
 
   const hemiLight = new THREE.HemisphereLight(0x9ec5e8, 0x5c4b3b, 0.95);
   hemiLight.position.set(0, 120, 0);
   scene.add(hemiLight);
 
-  // Static scene: the sun shadow map is re-rendered only when lighting/geometry changes
-  renderer.shadowMap.autoUpdate = false;
-  renderer.shadowMap.needsUpdate = true;
-
   const sunLight = new THREE.DirectionalLight(0xffc88a, 2.35);
   sunLight.position.set(-135, 68, 95);
   sunLight.castShadow = !isSoftwareGl;
   if (!isSoftwareGl) {
-    sunLight.shadow.mapSize.width = 4096;
-    sunLight.shadow.mapSize.height = 4096;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
     sunLight.shadow.camera.near = 20;
-    sunLight.shadow.camera.far = 520;
-    const d = 150;
+    sunLight.shadow.camera.far = 420;
+    const d = 140;
     sunLight.shadow.camera.left = -d;
     sunLight.shadow.camera.right = d;
     sunLight.shadow.camera.top = d;
     sunLight.shadow.camera.bottom = -d;
-    sunLight.shadow.bias = -0.00035;
-    sunLight.shadow.normalBias = 0.045;
-    sunLight.shadow.radius = 2.2;
-    // Residual light in shadow ~ diffuse transmission through the PVC roof membrane & skylight
-    sunLight.shadow.intensity = 0.9;
+    sunLight.shadow.bias = -0.0005;
+    sunLight.shadow.normalBias = 0.04;
   }
-  sunLight.target.position.set(10, 0, -10);
-  scene.add(sunLight, sunLight.target);
+  scene.add(sunLight);
 
   const rimLight = new THREE.DirectionalLight(0x7dd3fc, 0.65);
   rimLight.position.set(140, 55, -120);
   scene.add(rimLight);
 
-  // Stage LED spill (teal/cobalt wash from the 24.5 m LED wall)
+  // Stage & Arena Accent PointLights (strictly <= 4 unshadowed lights per GPU/budget rules)
   const stageCenterW = cadToWorld(82, 412, 9);
   const stageGlowLight = new THREE.PointLight(0x2dd4bf, 18, 65, 1.4);
   stageGlowLight.position.set(stageCenterW.x + 8, 9.5, stageCenterW.z - 6);
   scene.add(stageGlowLight);
 
-  // Interior high-bay illumination: one broad overhead fill per hall bay (soft falloff, no shadows)
-  const interiorBays: Array<{ cad: [number, number]; range: number; weight: number }> = [
-    { cad: [100, 70], range: 62, weight: 1.0 },
-    { cad: [100, 215], range: 62, weight: 1.0 },
-    { cad: [250, 360], range: 58, weight: 0.95 },
-    { cad: [250, 480], range: 58, weight: 0.95 },
-    { cad: [390, 360], range: 58, weight: 0.95 },
-    { cad: [390, 480], range: 58, weight: 0.95 },
-    { cad: [520, 510], range: 48, weight: 0.9 },
-  ];
-  const interiorLights = interiorBays.map((bay) => {
-    // Downward-only (like real high-bay optics) so the roof membrane is not lit from inside
-    const w = cadToWorld(bay.cad[0], bay.cad[1], 12.6);
-    const light = new THREE.SpotLight(0xfff1de, 1, bay.range, 1.25, 1.0, 0.55);
-    light.position.set(w.x, 12.6, w.z);
-    light.target.position.set(w.x, 0, w.z);
-    light.userData.weight = bay.weight;
-    scene.add(light, light.target);
-    return light;
-  });
+  const northWingLight = new THREE.PointLight(0xffedd5, 10, 75, 1.5);
+  const nwMid = cadToWorld(95, 150, 11);
+  northWingLight.position.set(nwMid.x, 11, nwMid.z);
+  scene.add(northWingLight);
 
-  // Warm front-of-house key light on the speaker podium & panel (from the FOH truss)
-  const stageKey = new THREE.SpotLight(0xfff0dc, 0, 70, 0.32, 0.55, 1.2);
-  const stageKeyPos = cadToWorld(150, 330, 15);
-  stageKey.position.set(stageKeyPos.x, 15, stageKeyPos.z);
-  const stageKeyTarget = cadToWorld(58, 420, 2.5);
-  stageKey.target.position.set(stageKeyTarget.x, 2.5, stageKeyTarget.z);
-  scene.add(stageKey, stageKey.target);
+  const centralArenaLight = new THREE.PointLight(0xffe8c8, 12, 85, 1.5);
+  const caMid = cadToWorld(325, 430, 11);
+  centralArenaLight.position.set(caMid.x, 11, caMid.z);
+  scene.add(centralArenaLight);
+
+  const hardwareWingLight = new THREE.PointLight(0xd1fae5, 8, 55, 1.5);
+  const hwMid = cadToWorld(520, 510, 9);
+  hardwareWingLight.position.set(hwMid.x, 9, hwMid.z);
+  scene.add(hardwareWingLight);
 
   // ---------------------------------------------------------------------------
   // 2. SHARED PBR MATERIAL LIBRARY (Calibrated Roughness / Metalness Contrast)
   // ---------------------------------------------------------------------------
-  const loadedTextures: THREE.Texture[] = [];
-  const maxAniso = renderer.capabilities.getMaxAnisotropy();
-  const pbrAsphalt = loadPbrSet('asphalt', maxAniso, notifyAsync, loadedTextures);
-  const pbrConcrete = loadPbrSet('concrete', maxAniso, notifyAsync, loadedTextures);
-  const pbrGrass = loadPbrSet('grass', maxAniso, notifyAsync, loadedTextures);
-  const pbrCarpet = loadPbrSet('carpet', maxAniso, notifyAsync, loadedTextures);
-  const pbrPavers = loadPbrSet('pavers', maxAniso, notifyAsync, loadedTextures);
-  const pbrMetal = loadPbrSet('metal', maxAniso, notifyAsync, loadedTextures);
-  const pbrMembrane = loadPbrSet('membrane', maxAniso, notifyAsync, loadedTextures);
-  const macroTex = loadMacroVariation(maxAniso, notifyAsync, loadedTextures);
-
-  // World-space bounds of the baked night light-pool map (arena + aprons + adjacent roads)
-  const lightmapBounds = { minX: -112, minZ: -122, sizeX: 236, sizeZ: 228 };
-
-  const pbr = (set: { map: THREE.Texture; normalMap: THREE.Texture; orm: THREE.Texture }, normalScale = 1) => ({
-    map: set.map,
-    normalMap: set.normalMap,
-    normalScale: new THREE.Vector2(normalScale, normalScale),
-    roughnessMap: set.orm,
-    aoMap: set.orm,
-    aoMapIntensity: 0.85,
-  });
-
   const matCampusGrass = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xe8efe0, roughness: 1, metalness: 0, ...pbr(pbrGrass, 0.9) })
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.grassColor,
+      roughness: 0.94,
+      metalness: 0.0,
+    })
   );
-  addMacroVariation(matCampusGrass, macroTex, 160, 0.95, new THREE.Color(1.18, 1.06, 0.62));
   const matAsphalt = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, ...pbr(pbrAsphalt, 1.1) })
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.asphaltColor,
+      roughness: 0.88,
+      metalness: 0.04,
+    })
   );
-  addMacroVariation(matAsphalt, macroTex, 90, 0.55);
   const matArenaConcrete = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xf2f1ec, roughness: 1, metalness: 0, ...pbr(pbrConcrete, 0.8) })
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.concreteColor,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.03,
+      roughness: 0.82,
+      metalness: 0.05,
+    })
   );
-  addMacroVariation(matArenaConcrete, macroTex, 70, 0.45);
-  const matPlazaPavers = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, ...pbr(pbrPavers, 1.0) })
-  );
-  addMacroVariation(matPlazaPavers, macroTex, 50, 0.4);
-  // Light-grey needle-punch aisle carpet on the promenades
   const matPromenadeStone = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x8f969e, roughness: 1, metalness: 0, ...pbr(pbrCarpet, 0.7) })
+    new THREE.MeshStandardMaterial({
+      color: 0xeaf1ee,
+      roughness: 0.72,
+      metalness: 0.06,
+    })
   );
-  // Satin anodised aluminium (box trusses, stanchions)
   const matSteelTruss = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xe4e8ec,
-      roughness: 1,
-      metalness: 1,
-      roughnessMap: pbrMetal.orm,
-      normalMap: pbrMetal.normalMap,
-      normalScale: new THREE.Vector2(0.25, 0.25),
+      color: 0xdbe2ea,
+      roughness: 0.34,
+      metalness: 0.78,
     })
   );
-  // Black powder-coated steel / ABS (counters, cabinets, speaker boxes)
   const matDarkSteel = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x1a1d22,
-      roughness: 0.55,
-      metalness: 0.35,
-    })
-  );
-  // White high-pressure-laminate event counters with dark kick plates
-  const matCounterWhite = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xe9e8e4,
-      roughness: 0.32,
-      metalness: 0,
-      clearcoat: 0.3,
-      clearcoatRoughness: 0.4,
-    })
-  );
-  // Painted structural steel (portal frames)
-  const matStructuralSteel = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xd8dde2, roughness: 0.48, metalness: 0.55 })
-  );
-  const matKerb = trackMat(new THREE.MeshStandardMaterial({ color: 0xb9b6ae, roughness: 0.85, metalness: 0 }));
-  const matRoadPaint = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xe9e7df,
-      roughness: 0.62,
-      metalness: 0,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-    })
-  );
-  const matRoadPaintYellow = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xd6a21e,
-      roughness: 0.62,
-      metalness: 0,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      color: 0x1b2432,
+      roughness: 0.42,
+      metalness: 0.72,
     })
   );
   const matStageDeck = trackMat(
@@ -315,40 +224,29 @@ export function buildArenaScene(
   );
   const matRoofMembrane = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0xffffff,
-      map: pbrMembrane.map,
-      normalMap: pbrMembrane.normalMap,
-      normalScale: new THREE.Vector2(0.6, 0.6),
-      roughness: 1,
-      roughnessMap: pbrMembrane.orm,
-      metalness: 0,
-      sheen: 0.4,
-      sheenRoughness: 0.7,
-      sheenColor: new THREE.Color(0xffffff),
+      color: 0xf8fafc,
+      roughness: 0.42,
+      metalness: 0.02,
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.44,
       side: THREE.DoubleSide,
       depthWrite: false,
-      emissive: 0xfff1df,
-      emissiveIntensity: 0,
     })
   );
   const matGlassCabin = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0xc9dde8,
-      roughness: 0.04,
-      metalness: 0,
-      ior: 1.52,
-      specularIntensity: 1,
+      color: 0x93c5fd,
+      roughness: 0.12,
+      metalness: 0.15,
       transparent: true,
-      opacity: 0.26,
+      opacity: 0.42,
       depthWrite: false,
     })
   );
   const matWarmInterior = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x8c7b69,
-      emissive: 0xffc98a,
+      color: 0xfef3c7,
+      emissive: 0xf59e0b,
       emissiveIntensity: 0.38,
       roughness: 0.85,
     })
@@ -376,95 +274,37 @@ export function buildArenaScene(
   // 3. EXTENDED CHANDIGARH UNIVERSITY CAMPUS TERRAIN, ROADS & BUS LANE
   // ---------------------------------------------------------------------------
   const campusTerrain = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(760, 760, 1, 1)),
+    trackGeo(new THREE.PlaneGeometry(760, 760)),
     matCampusGrass
   );
   campusTerrain.rotation.x = -Math.PI / 2;
   campusTerrain.position.y = -0.05;
   campusTerrain.receiveShadow = true;
   root.add(campusTerrain);
-  applyWorldUVs(campusTerrain, 5, lightmapBounds);
-
-  const groundMeshes: THREE.Mesh[] = [campusTerrain];
-  const addRoad = (cadX: number, cadY: number, w: number, d: number) => {
-    const pos = cadToWorld(cadX, cadY, 0.01);
-    const road = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(w, d)), matAsphalt);
-    road.rotation.x = -Math.PI / 2;
-    road.position.set(pos.x, 0.01, pos.z);
-    road.receiveShadow = true;
-    root.add(road);
-    applyWorldUVs(road, 4, lightmapBounds);
-    groundMeshes.push(road);
-    // Raised concrete kerbs along both long edges
-    const alongZ = d > w;
-    const len = alongZ ? d : w;
-    for (const side of [-1, 1]) {
-      const kerb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(alongZ ? 0.3 : len, 0.16, alongZ ? len : 0.3)), matKerb);
-      kerb.position.set(
-        pos.x + (alongZ ? side * (w / 2 + 0.15) : 0),
-        0.08,
-        pos.z + (alongZ ? 0 : side * (d / 2 + 0.15))
-      );
-      kerb.receiveShadow = true;
-      kerb.castShadow = !isSoftwareGl;
-      root.add(kerb);
-    }
-    return { pos, alongZ, len, w, d };
-  };
-
-  // Painted markings: solid edge lines, dashed centre line, optional zebra crossing
-  const paintLine = (x: number, z: number, lx: number, lz: number, mat = matRoadPaint) => {
-    const m = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(lx, lz)), mat);
-    m.rotation.x = -Math.PI / 2;
-    m.position.set(x, 0.022, z);
-    m.receiveShadow = true;
-    root.add(m);
-  };
-  const markRoad = (r: ReturnType<typeof addRoad>, zebraAt?: number) => {
-    const { pos, alongZ, len, w, d } = r;
-    const halfW = (alongZ ? w : d) / 2 - 0.45;
-    for (const side of [-1, 1]) {
-      if (alongZ) paintLine(pos.x + side * halfW, pos.z, 0.15, len - 1);
-      else paintLine(pos.x, pos.z + side * halfW, len - 1, 0.15);
-    }
-    for (let t = -len / 2 + 2; t < len / 2 - 3; t += 6) {
-      if (alongZ) paintLine(pos.x, pos.z + t + 1.5, 0.14, 3, matRoadPaintYellow);
-      else paintLine(pos.x + t + 1.5, pos.z, 3, 0.14, matRoadPaintYellow);
-    }
-    if (zebraAt !== undefined) {
-      for (let k = -6; k <= 6; k++) {
-        if (alongZ) paintLine(pos.x + k * 1.0, pos.z + zebraAt, 0.5, 4);
-        else paintLine(pos.x + zebraAt + k * 1.0, pos.z, 0.5, 4);
-      }
-    }
-  };
 
   // West Chandigarh University Bus Parking Lane (matches yellow buses on left of Fig. 1)
-  const busRoad = addRoad(-55, 290, 34, 240);
-  markRoad(busRoad);
-  // Angled bus bay dividers along the western parking strip
-  for (let bz = -110; bz <= 110; bz += 14) {
-    paintLine(busRoad.pos.x - 13.2, busRoad.pos.z + bz, 6.5, 0.14);
-  }
-  // South Arrival Avenue & Check-In Plaza Apron
-  const southRoad = addRoad(260, 610, 260, 42);
-  markRoad(southRoad, cadToWorld(325, 0, 0).x - cadToWorld(260, 0, 0).x);
-  // North Entry Access Road (Gate A)
-  const northRoad = addRoad(100, -52, 92, 32);
-  markRoad(northRoad, 0);
+  const busRoadPos = cadToWorld(-55, 290, 0.01);
+  const busRoad = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(34, 240)), matAsphalt);
+  busRoad.rotation.x = -Math.PI / 2;
+  busRoad.position.set(busRoadPos.x, 0.01, busRoadPos.z);
+  busRoad.receiveShadow = true;
+  root.add(busRoad);
 
-  // Interlocking-paver arrival plazas outside Gate A (north) and Gate B (south)
-  const addPlaza = (cadX: number, cadY: number, w: number, d: number) => {
-    const pos = cadToWorld(cadX, cadY, 0.03);
-    const plaza = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, 0.06, d)), matPlazaPavers);
-    plaza.position.set(pos.x, 0.03, pos.z);
-    plaza.receiveShadow = true;
-    root.add(plaza);
-    applyWorldUVs(plaza, 3.2, lightmapBounds);
-    groundMeshes.push(plaza);
-  };
-  addPlaza(100, -22, 46, 9);
-  addPlaza(325, 575, 54, 11);
+  // South Arrival Avenue & Check-In Plaza Apron
+  const southRoadPos = cadToWorld(260, 610, 0.01);
+  const southRoad = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(260, 42)), matAsphalt);
+  southRoad.rotation.x = -Math.PI / 2;
+  southRoad.position.set(southRoadPos.x, 0.01, southRoadPos.z);
+  southRoad.receiveShadow = true;
+  root.add(southRoad);
+
+  // North Entry Access Road (Gate A)
+  const northRoadPos = cadToWorld(100, -52, 0.01);
+  const northRoad = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(92, 32)), matAsphalt);
+  northRoad.rotation.x = -Math.PI / 2;
+  northRoad.position.set(northRoadPos.x, 0.01, northRoadPos.z);
+  northRoad.receiveShadow = true;
+  root.add(northRoad);
 
   // ---------------------------------------------------------------------------
   // 4. EXACT 1:1 L-SHAPED BUS PARKING ARENA PLINTH & PROMENADES
@@ -475,8 +315,6 @@ export function buildArenaScene(
   );
   arenaPlinth.receiveShadow = true;
   root.add(arenaPlinth);
-  applyWorldUVs(arenaPlinth, 6.1, lightmapBounds);
-  groundMeshes.push(arenaPlinth);
 
   // 28 ft North Central Promenade (CAD x=78..106, y=4..300)
   const northPromPos = cadToWorld(92, 152, 0.17);
@@ -488,8 +326,6 @@ export function buildArenaScene(
   northPromMesh.position.set(northPromPos.x, 0.17, northPromPos.z);
   northPromMesh.receiveShadow = true;
   root.add(northPromMesh);
-  applyWorldUVs(northPromMesh, 2, lightmapBounds);
-  groundMeshes.push(northPromMesh);
 
   // 18 ft Main East-West Sponsor Promenade (CAD x=202..448, y=420..436)
   const ewPromPos = cadToWorld(325, 428, 0.17);
@@ -501,53 +337,70 @@ export function buildArenaScene(
   ewPromMesh.position.set(ewPromPos.x, 0.17, ewPromPos.z);
   ewPromMesh.receiveShadow = true;
   root.add(ewPromMesh);
-  applyWorldUVs(ewPromMesh, 2, lightmapBounds);
-  groundMeshes.push(ewPromMesh);
 
   // ---------------------------------------------------------------------------
   // 5. CHANDIGARH UNIVERSITY ACADEMIC BLOCK A3 — REAL-VENUE ARCHITECTURAL LANDMARKS
   // ---------------------------------------------------------------------------
   const matCuConcreteWhite = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xeef1f3,
-      emissive: 0xffe9cf,
-      emissiveIntensity: 0,
-      roughness: 0.78,
-      metalness: 0,
+      color: 0xf4f7fa,
+      emissive: 0xdce6f2,
+      emissiveIntensity: 0.22,
+      roughness: 0.72,
+      metalness: 0.05,
     })
   );
-
-  // Facade materials: albedo from the measured CU A3 elevation canvases; glass panes get a
-  // near-mirror roughness (reflecting the sky/HDRI) and, at night, a per-room lit-window emissive.
-  const facadeMaps: Array<{ mat: THREE.MeshStandardMaterial; night: THREE.Texture | null }> = [];
-  const createFacadeMaterial = (tex: THREE.Texture, seed: number) => {
-    const derived = deriveFacadeMaps(tex, seed);
-    if (derived) extraTextures.push(derived.roughness, derived.nightEmissive);
-    const mat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: tex,
-        roughness: 1,
-        roughnessMap: derived?.roughness ?? null,
-        metalness: 0,
-        emissive: 0xffffff,
-        emissiveMap: derived?.nightEmissive ?? null,
-        emissiveIntensity: 0,
-        envMapIntensity: 1.15,
-      })
-    );
-    facadeMaps.push({ mat, night: derived?.nightEmissive ?? null });
-    return mat;
-  };
-  const matCuA3Front = createFacadeMaterial(textures.cuA3MainFacade, 11);
-  const matCuA3Side = createFacadeMaterial(textures.cuA3SideFacade, 23);
-  const matCuA3Overhang = createFacadeMaterial(textures.cuA3OverhangBand, 37);
-  const matBuildingWall = createFacadeMaterial(textures.buildingFacade, 53);
+  const matCuA3Front = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.cuA3MainFacade,
+      emissive: 0xffffff,
+      emissiveMap: textures.cuA3MainFacade,
+      emissiveIntensity: 0.42,
+      roughness: 0.58,
+      metalness: 0.14,
+    })
+  );
+  const matCuA3Side = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.cuA3SideFacade,
+      emissive: 0xffffff,
+      emissiveMap: textures.cuA3SideFacade,
+      emissiveIntensity: 0.42,
+      roughness: 0.58,
+      metalness: 0.14,
+    })
+  );
+  const matCuA3Overhang = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.cuA3OverhangBand,
+      emissive: 0xffffff,
+      emissiveMap: textures.cuA3OverhangBand,
+      emissiveIntensity: 0.42,
+      roughness: 0.58,
+      metalness: 0.14,
+    })
+  );
+  const matBuildingWall = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.buildingFacade,
+      emissive: 0xffffff,
+      emissiveMap: textures.buildingFacade,
+      emissiveIntensity: 0.34,
+      roughness: 0.62,
+      metalness: 0.14,
+    })
+  );
   const matRoofConcrete = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xc3c6c8,
-      roughness: 0.92,
-      metalness: 0,
+      color: 0xe2e8f0,
+      emissive: 0xcbd5e1,
+      emissiveIntensity: 0.12,
+      roughness: 0.86,
+      metalness: 0.04,
     })
   );
   const matCuRoofSign = trackMat(
@@ -636,10 +489,8 @@ export function buildArenaScene(
   // Reusable composite palm tree builder matching the tropical palms along CU Block A3
   const palmTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.3, 6.2, 7));
   const palmFrondGeo = trackGeo(new THREE.ConeGeometry(0.75, 3.2, 5));
-  const palmPlaceholders: THREE.Group[] = [];
   const createCuPalmTree = (x: number, z: number, scale = 1): THREE.Group => {
     const g = new THREE.Group();
-    palmPlaceholders.push(g);
     g.position.set(x, 0, z);
     g.scale.setScalar(scale);
     const trunk = new THREE.Mesh(palmTrunkGeo, matCuPalmTrunk);
@@ -1068,27 +919,16 @@ export function buildArenaScene(
     stageFocal.add(wedge);
   }
 
-  const earlyTrussCache = new Map<string, THREE.BufferGeometry>();
-  const boxTrussEarly = (length: number, size: number) => {
-    const key = `${length.toFixed(2)}:${size.toFixed(2)}`;
-    let g = earlyTrussCache.get(key);
-    if (!g) {
-      g = trackGeo(createBoxTrussGeometry(length, size, size * 0.065));
-      earlyTrussCache.set(key, g);
-    }
-    return g;
-  };
-
   // Panoramic Zero to One Main LED Screen (24.5m wide x 9.2m tall) facing BOTH wings
-  // LED panels are black SMD tiles: no lit albedo, all colour comes from emission
   const stageLedMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x050607,
+      color: 0xffffff,
+      map: textures.mainStageLed,
       emissive: 0xffffff,
       emissiveMap: textures.mainStageLed,
       emissiveIntensity: 0.95,
-      roughness: 0.38,
-      metalness: 0,
+      roughness: 0.22,
+      metalness: 0.05,
     })
   );
   const ledScreen = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(24.5, 9.2)), stageLedMat);
@@ -1096,40 +936,24 @@ export function buildArenaScene(
   stageFocal.add(ledScreen);
 
   // Heavy black structural LED cabinet backing behind screen
-  // Thin LED cabinets hung on a ground-supported truss frame (visible from behind like a real rig)
   const ledBacking = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(24.9, 9.4, 0.16)),
+    trackGeo(new THREE.BoxGeometry(25.2, 9.7, 0.85)),
     matDarkSteel
   );
-  ledBacking.position.set(0, 5.1, -1.7);
+  ledBacking.position.set(0, 5.1, -2.1);
   ledBacking.castShadow = !isSoftwareGl;
   stageFocal.add(ledBacking);
-  for (const tx of [-11.5, -5.8, 0, 5.8, 11.5]) {
-    const upright = new THREE.Mesh(boxTrussEarly(10.2, 0.4), matSteelTruss);
-    upright.rotation.z = Math.PI / 2;
-    upright.position.set(tx, 5.1, -2.15);
-    upright.castShadow = !isSoftwareGl;
-    stageFocal.add(upright);
-    const brace = new THREE.Mesh(boxTrussEarly(3.6, 0.3), matSteelTruss);
-    brace.rotation.set(0, Math.PI / 2, -0.95);
-    brace.position.set(tx, 1.6, -3.4);
-    stageFocal.add(brace);
-  }
-  for (const ty of [9.95, 0.3]) {
-    const chord = new THREE.Mesh(boxTrussEarly(25.0, 0.4), matSteelTruss);
-    chord.position.set(0, ty, -2.15);
-    stageFocal.add(chord);
-  }
 
   // Twin Angled Side IMAG Live Countdown LED Wings (left & right of main LED)
   const imagLedMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x050607,
+      color: 0xffffff,
+      map: textures.stageImagWing,
       emissive: 0xffffff,
       emissiveMap: textures.stageImagWing,
       emissiveIntensity: 0.92,
-      roughness: 0.38,
-      metalness: 0,
+      roughness: 0.22,
+      metalness: 0.06,
     })
   );
   for (const side of [-1, 1]) {
@@ -1144,65 +968,29 @@ export function buildArenaScene(
     stageFocal.add(imagGroup);
   }
 
-  // Overhead Stage Truss Rigging Frame (Left/Right Towers + Overhead Proscenium) — real
-  // aluminium box truss with lacing, ground-supported on two towers
-  const trussCache = new Map<string, THREE.BufferGeometry>();
-  const boxTruss = (length: number, size: number) => {
-    const key = `${length.toFixed(2)}:${size.toFixed(2)}`;
-    let g = trussCache.get(key);
-    if (!g) {
-      g = trackGeo(createBoxTrussGeometry(length, size, size * 0.065));
-      trussCache.set(key, g);
-    }
-    return g;
-  };
-  const trussTopBar = new THREE.Mesh(boxTruss(36.5, 0.76), matSteelTruss);
+  // Overhead Stage Truss Rigging Frame (Left/Right Towers + Overhead Proscenium)
+  const trussTopBar = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(36.5, 1.15, 1.4)),
+    matSteelTruss
+  );
   trussTopBar.position.set(0, 11.4, -1.2);
-  trussTopBar.castShadow = !isSoftwareGl;
   stageFocal.add(trussTopBar);
 
-  const trussFrontBridge = new THREE.Mesh(boxTruss(27, 0.52), matSteelTruss);
-  trussFrontBridge.position.set(0, 11.2, 5.0);
-  trussFrontBridge.castShadow = !isSoftwareGl;
-  stageFocal.add(trussFrontBridge);
-  for (const bx of [-13.4, 13.4]) {
-    const link = new THREE.Mesh(boxTruss(6.2, 0.52), matSteelTruss);
-    link.rotation.y = Math.PI / 2;
-    link.position.set(bx, 11.3, 1.9);
-    stageFocal.add(link);
-  }
-
-  // Moving-head spot fixtures hung on the front truss (yoke + head), lenses glow at night
-  const matFixtureLens = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xe0f2ff, emissiveIntensity: 2.2, roughness: 0.2 })
+  const trussFrontBridge = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(27, 0.75, 0.85)),
+    matSteelTruss
   );
-  const fixtureHeadGeo = trackGeo(new THREE.CylinderGeometry(0.2, 0.26, 0.48, 12));
-  const lensGeo = trackGeo(new THREE.CircleGeometry(0.17, 16));
-  const yokeGeo = trackGeo(new THREE.BoxGeometry(0.56, 0.08, 0.16));
-  for (let k = 0; k < 8; k++) {
-    const fx = -11.2 + k * 3.2;
-    const fixture = new THREE.Group();
-    fixture.position.set(fx, 10.62, 5.0);
-    const yoke = new THREE.Mesh(yokeGeo, matDarkSteel);
-    yoke.position.y = 0.2;
-    const head = new THREE.Mesh(fixtureHeadGeo, matDarkSteel);
-    head.rotation.x = Math.PI - 0.55;
-    const lens = new THREE.Mesh(lensGeo, matFixtureLens);
-    lens.position.set(0, -0.2, 0.13);
-    lens.rotation.x = Math.PI / 2 - 0.55;
-    fixture.add(yoke, head, lens);
-    stageFocal.add(fixture);
-  }
+  trussFrontBridge.position.set(0, 11.2, 5.0);
+  stageFocal.add(trussFrontBridge);
 
   for (const sx of [-13.4, 13.4]) {
-    const tower = new THREE.Mesh(boxTruss(11.6, 0.6), matSteelTruss);
-    tower.rotation.z = Math.PI / 2;
+    const tower = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.1, 11.6, 1.35)),
+      matDarkSteel
+    );
     tower.position.set(sx, 5.8, -1.2);
     tower.castShadow = !isSoftwareGl;
     stageFocal.add(tower);
-    const basePlate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.4, 0.06, 1.4)), matDarkSteel);
-    basePlate.position.set(sx, 0.03, -1.2);
-    stageFocal.add(basePlate);
 
     // Suspended Line-Array Concert Speaker Clusters (curved stack of 6 cabinets)
     for (let k = 0; k < 6; k++) {
@@ -1250,9 +1038,6 @@ export function buildArenaScene(
   spGestureArm.rotation.set(0.8, 0, -0.45);
   speakerGroup.add(spLegs, spTorso, spHead, spGestureArm);
   stageFocal.add(speakerGroup);
-  const stagePeople: Array<{ anchor: THREE.Object3D; seated: boolean; top: number; parts: THREE.Mesh[] }> = [
-    { anchor: speakerGroup, seated: false, top: 0x1c2333, parts: [spLegs, spTorso, spHead, spGestureArm] },
-  ];
 
   // 4 Seated VIP Dignitaries / Industry Panelists in Modern Stage Armchairs
   const vipXs = [-6.8, -4.1, 4.1, 6.8];
@@ -1275,7 +1060,6 @@ export function buildArenaScene(
     vipHead.position.set(0, 1.32, -0.02);
     vipSeat.add(cushion, backrest, vipTorso, vipHead);
     stageFocal.add(vipSeat);
-    stagePeople.push({ anchor: vipSeat, seated: true, top: vipBlazerColors[idx], parts: [vipTorso, vipHead] });
   });
 
   // Low glass stage coffee tables between left & right VIP pairs
@@ -1287,19 +1071,26 @@ export function buildArenaScene(
     stageFocal.add(tableTop, tableLeg);
   }
 
-  // Volumetric haze shafts from the moving heads toward the audience (soft-edged, additive)
-  const stageBeamMats: THREE.ShaderMaterial[] = [];
-  const beamGeo = trackGeo(new THREE.ConeGeometry(3.4, 15, 28, 1, true));
-  const beamOffsets = [-11.2, -4.8, 1.6, 8.0];
+  // Subtle volumetric stage beam cones projecting outward from top proscenium toward audience
+  const stageBeamMats: THREE.MeshBasicMaterial[] = [];
+  const beamGeo = trackGeo(new THREE.ConeGeometry(4.2, 15, 16, 1, true));
+  const beamOffsets = [-9, -3, 3, 9];
   beamOffsets.forEach((bx, i) => {
-    const bMat = trackMat(createVolumetricBeamMaterial(i % 2 === 0 ? 0x5eead4 : 0x93c5fd, 0.12));
+    const bMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0x10b981 : 0x3b82f6,
+        transparent: true,
+        opacity: 0.12,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
     stageBeamMats.push(bMat);
     const cone = new THREE.Mesh(beamGeo, bMat);
-    cone.userData.excludeFromAO = true;
-    cone.position.set(bx, 4.2, 9.4);
-    cone.rotation.x = -0.62;
-    cone.rotation.z = bx * -0.03;
-    cone.renderOrder = 8;
+    cone.position.set(bx, 6.4, 6.2);
+    cone.rotation.x = -0.38;
+    cone.rotation.z = bx * -0.025;
     stageFocal.add(cone);
   });
 
@@ -1327,24 +1118,12 @@ export function buildArenaScene(
 
   // 4 glowing broadcast monitors on AV console
   for (let m = 0; m < 4; m++) {
-    const mon = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.06, 0.62, 1.1)), [
-      imagLedMat,
-      imagLedMat,
-      matDarkSteel,
-      matDarkSteel,
-      matDarkSteel,
-      matDarkSteel,
-    ]);
+    const mon = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.12, 0.65, 1.15)),
+      matLedAccentBlue
+    );
     mon.position.set(-1.3, 2.25, -3.4 + m * 2.25);
     fohGroup.add(mon);
-  }
-  // Sound / lighting / broadcast operators standing at the console, facing the stage
-  for (const oz of [-2.3, 0.1, 2.4]) {
-    const anchor = new THREE.Object3D();
-    anchor.position.set(0.65, 0.85, oz);
-    anchor.rotation.y = -Math.PI / 2;
-    fohGroup.add(anchor);
-    stagePeople.push({ anchor, seated: false, top: 0x16181d, parts: [] });
   }
 
   // Broadcast Cinema Camera Jib Crane beside FOH Console sweeping toward the stage
@@ -1474,19 +1253,17 @@ export function buildArenaScene(
           [x, y + height],
         ];
 
-    // Exhibition carpet tiles dyed in a deep version of the track colour (opaque, PBR)
-    const carpetColor = new THREE.Color(track.zoneStroke).lerp(new THREE.Color(0x30343a), 0.42);
+    const floorTex = textures.trackFloorDecals.get(track.id);
     const floorMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: carpetColor,
-        emissive: new THREE.Color(track.zoneStroke),
-        emissiveIntensity: 0,
-        roughness: 1,
-        metalness: 0,
-        ...pbr(pbrCarpet, 0.8),
+        color: new THREE.Color(track.zoneFill),
+        map: floorTex,
+        roughness: 0.78,
+        metalness: 0.04,
+        transparent: true,
+        opacity: 0.74,
       })
     );
-    floorMat.userData.baseColor = carpetColor.clone();
     trackFloorMats.set(track.id, floorMat);
 
     const floorMesh = new THREE.Mesh(
@@ -1498,8 +1275,6 @@ export function buildArenaScene(
     floorMesh.userData.trackId = track.id;
     trackZoneGroup.add(floorMesh);
     interactables.push(floorMesh);
-    applyWorldUVs(floorMesh, 2, lightmapBounds);
-    groundMeshes.push(floorMesh);
 
     // Illuminated zone perimeter rail (boosts emissive when track is selected)
     const railMat = trackMat(
@@ -1507,8 +1282,7 @@ export function buildArenaScene(
         color: new THREE.Color(track.zoneStroke),
         emissive: new THREE.Color(track.zoneStroke),
         emissiveIntensity: 0.45,
-        roughness: 0.35,
-        metalness: 0.4,
+        roughness: 0.3,
       })
     );
     trackHighlightRails.set(track.id, railMat);
@@ -1519,8 +1293,8 @@ export function buildArenaScene(
       const wa = cadToWorld(ax, ay, 0.21);
       const wb = cadToWorld(bx, by, 0.21);
       const len = Math.hypot(wb.x - wa.x, wb.z - wa.z);
-      const seg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(len, 0.05, 0.12)), railMat);
-      seg.position.set((wa.x + wb.x) / 2, 0.195, (wa.z + wb.z) / 2);
+      const seg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(len, 0.09, 0.24)), railMat);
+      seg.position.set((wa.x + wb.x) / 2, 0.21, (wa.z + wb.z) / 2);
       seg.rotation.y = -Math.atan2(wb.z - wa.z, wb.x - wa.x);
       trackZoneGroup.add(seg);
     }
@@ -1544,20 +1318,21 @@ export function buildArenaScene(
     const spanW = Math.min(18.5, Math.max(12.5, (width * FT_TO_M) * 0.55));
     const gantryH = 8.4;
 
-    // Two ground-supported box-truss legs on steel base plates + box-truss header bridge
+    // Two vertical steel truss legs
     for (const lx of [-spanW / 2, spanW / 2]) {
-      const leg = new THREE.Mesh(boxTruss(gantryH, 0.4), matSteelTruss);
-      leg.rotation.z = Math.PI / 2;
+      const leg = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.45, gantryH, 0.45)),
+        matDarkSteel
+      );
       leg.position.set(lx, gantryH / 2, 0);
-      leg.castShadow = !isSoftwareGl;
       gantryGroup.add(leg);
-      const plate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.0, 0.05, 1.0)), matDarkSteel);
-      plate.position.set(lx, 0.025, 0);
-      gantryGroup.add(plate);
     }
-    const topBridge = new THREE.Mesh(boxTruss(spanW + 0.4, 0.4), matSteelTruss);
+    // Top truss bridge
+    const topBridge = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(spanW + 0.8, 0.55, 0.65)),
+      matSteelTruss
+    );
     topBridge.position.set(0, gantryH, 0);
-    topBridge.castShadow = !isSoftwareGl;
     gantryGroup.add(topBridge);
 
     // Double-sided illuminated Department + Track Header Board
@@ -1823,11 +1598,6 @@ export function buildArenaScene(
     const halfSpan = span * 0.5;
     const rafterLen = Math.hypot(halfSpan, ridgeH - eaveH);
     const roofPitch = Math.atan2(ridgeH - eaveH, halfSpan);
-    const columnGeo = trackGeo(createIBeamGeometry(eaveH, 0.62, 0.3));
-    const rafterGeo = trackGeo(createIBeamGeometry(rafterLen, 0.56, 0.26));
-    const kneeGeo = trackGeo(createIBeamGeometry(2.4, 0.34, 0.18));
-    const tieGeo = trackGeo(new THREE.CylinderGeometry(0.09, 0.09, span, 8));
-    const footingGeo = trackGeo(new THREE.BoxGeometry(1.1, 0.24, 1.1));
 
     const wingTrussGroup = new THREE.Group();
     wingTrussGroup.position.set(midX, 0.14, midZ);
@@ -1845,15 +1615,12 @@ export function buildArenaScene(
       frame.position.set(0, 0, zOff);
 
       for (const side of [-1, 1]) {
-        // Universal-beam column (web across the span) on a concrete pad footing
-        const col = new THREE.Mesh(columnGeo, matStructuralSteel);
-        col.rotation.z = Math.PI / 2;
+        const col = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(0.55, eaveH, 0.55)),
+          matSteelTruss
+        );
         col.position.set(side * halfSpan, eaveH / 2, 0);
-        col.castShadow = !isSoftwareGl;
         frame.add(col);
-        const footing = new THREE.Mesh(footingGeo, matKerb);
-        footing.position.set(side * halfSpan, 0.12, 0);
-        frame.add(footing);
 
         // Hang Zero to One banners strictly on perimeter columns high up (clear of Track Gantries)
         if (i % 2 === 1 && i < bays && (runAlongZ || side === 1)) {
@@ -1862,39 +1629,23 @@ export function buildArenaScene(
           frame.add(flag);
         }
 
-        const rafter = new THREE.Mesh(rafterGeo, matStructuralSteel);
+        const rafter = new THREE.Mesh(
+          trackGeo(new THREE.BoxGeometry(rafterLen, 0.55, 0.4)),
+          matSteelTruss
+        );
         rafter.position.set(side * (halfSpan * 0.5), (eaveH + ridgeH) * 0.5, 0);
         rafter.rotation.z = side > 0 ? -roofPitch : roofPitch;
-        rafter.castShadow = !isSoftwareGl;
         frame.add(rafter);
-
-        // Haunch knee brace at the eave
-        const knee = new THREE.Mesh(kneeGeo, matStructuralSteel);
-        knee.position.set(side * (halfSpan - 1.1), eaveH - 0.6, 0);
-        knee.rotation.z = side > 0 ? Math.PI / 4 : -Math.PI / 4;
-        frame.add(knee);
       }
 
-      const tie = new THREE.Mesh(tieGeo, matStructuralSteel);
-      tie.rotation.z = Math.PI / 2;
+      const tie = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(span, 0.26, 0.26)),
+        matSteelTruss
+      );
       tie.position.set(0, eaveH, 0);
       frame.add(tie);
 
       wingTrussGroup.add(frame);
-    }
-
-    // Longitudinal eave beams + roof purlins tying the portal frames together
-    const purlinGeo = trackGeo(new THREE.CylinderGeometry(0.07, 0.07, length, 6));
-    for (const side of [-1, 1]) {
-      for (let k = 0; k <= 4; k++) {
-        const t = k / 4;
-        const px = side * halfSpan * (1 - t);
-        const py = eaveH + (ridgeH - eaveH) * t + 0.45;
-        const purlin = new THREE.Mesh(purlinGeo, matStructuralSteel);
-        purlin.rotation.x = Math.PI / 2;
-        purlin.position.set(px, py, 0);
-        wingTrussGroup.add(purlin);
-      }
     }
 
     // Translucent tensioned white roof panels mathematically flush on rafters
@@ -1905,17 +1656,12 @@ export function buildArenaScene(
       const slopeHolder = new THREE.Group();
       slopeHolder.position.set(side * (halfSpan * 0.5), (eaveH + ridgeH) * 0.5 + 0.34, coverCenterZ);
       slopeHolder.rotation.z = side > 0 ? -roofPitch : roofPitch;
-      const panelGeo = trackGeo(new THREE.PlaneGeometry(rafterLen, coverLen));
-      const puv = panelGeo.attributes.uv as THREE.BufferAttribute;
-      for (let k = 0; k < puv.count; k++) {
-        // seams run down the slope every ~3 m (welded PVC strips)
-        puv.setXY(k, (puv.getY(k) * coverLen) / 3, (puv.getX(k) * rafterLen) / 3);
-      }
-      const panel = new THREE.Mesh(panelGeo, matRoofMembrane);
+      const panel = new THREE.Mesh(
+        trackGeo(new THREE.PlaneGeometry(rafterLen, coverLen)),
+        matRoofMembrane
+      );
       panel.rotation.x = -Math.PI / 2;
       panel.renderOrder = 6;
-      panel.castShadow = !isSoftwareGl;
-      panel.userData.isRoofMembrane = true;
       slopeHolder.add(panel);
       wingRoofGroup.add(slopeHolder);
     }
@@ -1934,56 +1680,21 @@ export function buildArenaScene(
   // ---------------------------------------------------------------------------
   // 13. SPONSOR PROMENADE BOOTHS (SP-1..SP-6), TBI VC PITCH POD & MENTOR DESKS
   // ---------------------------------------------------------------------------
-  const vcScreenMatShared = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x050607,
-      emissive: 0xffffff,
-      emissiveMap: textures.vcPitchScreen,
-      emissiveIntensity: 0.7,
-      roughness: 0.3,
-    })
-  );
   const sponsorCadXs = [225, 265, 305, 345, 385, 422];
   sponsorCadXs.forEach((sx, i) => {
     const pos = cadToWorld(sx, 428, 0.19);
     const booth = new THREE.Group();
     booth.position.set(pos.x, 0.19, pos.z);
 
-    // Double-sided printed back wall (tension-fabric graphic on an aluminium frame)
-    const printMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: textures.sponsorSigns[i],
-        emissive: 0xffffff,
-        emissiveMap: textures.sponsorSigns[i],
-        emissiveIntensity: 0.12,
-        roughness: 0.7,
-      })
+    // Demo Counter
+    const counter = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(5.2, 1.05, 2.2)),
+      matDarkSteel
     );
-    const wall = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(5.0, 2.5, 0.12)),
-      [matSteelTruss, matSteelTruss, matSteelTruss, matSteelTruss, printMat, printMat]
-    );
-    wall.position.set(0, 1.4, 0);
-    wall.castShadow = !isSoftwareGl;
-    booth.add(wall);
+    counter.position.y = 0.525;
+    booth.add(counter);
 
-    // Demo counters on both faces: white laminate body, dark kick plate, wood-look worktop
-    for (const side of [-1, 1]) {
-      const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 0.96, 0.6)), matCounterWhite);
-      counter.position.set(0, 0.52, side * 1.05);
-      counter.castShadow = !isSoftwareGl;
-      const kick = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.36, 0.08, 0.56)), matDarkSteel);
-      kick.position.set(0, 0.04, side * 1.05);
-      const top = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.5, 0.04, 0.68)), matStageDeck);
-      top.position.set(0, 1.02, side * 1.05);
-      const demo = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.2, 0.68)), vcScreenMatShared);
-      demo.position.set(side * 1.3, 1.9, side * 0.065);
-      if (side < 0) demo.rotation.y = Math.PI;
-      booth.add(counter, kick, top, demo);
-    }
-
-    // Illuminated header fascia on slim posts
+    // Illuminated Header Fascia
     const fasciaMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: 0xffffff,
@@ -1994,12 +1705,14 @@ export function buildArenaScene(
         roughness: 0.3,
       })
     );
-    const fascia = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.4, 1.1, 0.22)), fasciaMat);
-    fascia.position.set(0, 3.35, 0);
+    const fascia = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.4, 1.35, 0.28)), fasciaMat);
+    fascia.position.set(0, 3.2, 0);
     booth.add(fascia);
-    for (const px of [-2.55, 2.55]) {
-      const post = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 3.9, 0.1)), matSteelTruss);
-      post.position.set(px, 1.95, 0);
+
+    // Two slim corner posts
+    for (const px of [-2.4, 2.4]) {
+      const post = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 3.8, 0.18)), matSteelTruss);
+      post.position.set(px, 1.9, 0);
       booth.add(post);
     }
     root.add(booth);
@@ -2035,11 +1748,12 @@ export function buildArenaScene(
   vcTable.position.set(1.2, 0.56, 0);
   const vcScreenMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x050607,
+      color: 0xffffff,
+      map: textures.vcPitchScreen,
       emissive: 0xffffff,
       emissiveMap: textures.vcPitchScreen,
-      emissiveIntensity: 0.8,
-      roughness: 0.3,
+      emissiveIntensity: 0.95,
+      roughness: 0.24,
     })
   );
   const vcScreen = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 2.2, 3.9)), vcScreenMat);
@@ -2061,7 +1775,7 @@ export function buildArenaScene(
     desk.position.set(pos.x, 0.19, pos.z);
 
     // Triage counter + glowing teal LED kickstrip
-    const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.8, 1.06, 1.65)), matCounterWhite);
+    const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.8, 1.06, 1.65)), matDarkSteel);
     counter.position.y = 0.53;
     const ledStrip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.6, 0.12, 1.72)), matLedAccentTeal);
     ledStrip.position.y = 0.92;
@@ -2204,41 +1918,27 @@ export function buildArenaScene(
   const matHighBayLed = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      emissive: 0xfff4e4,
+      emissive: 0xfff7ed,
       emissiveIntensity: 0.9,
       roughness: 0.2,
     })
   );
-  const matHighBayHousing = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x3b4048, roughness: 0.45, metalness: 0.7 })
+  const highBayInst = new THREE.InstancedMesh(
+    trackGeo(new THREE.CylinderGeometry(0.45, 0.72, 0.28, 10)),
+    matHighBayLed,
+    highBayCoords.length
   );
-  // UFO-style LED high-bay: finned housing, diffuser lens underneath, suspension drop rod
-  const highBayHousingGeo = trackGeo(new THREE.CylinderGeometry(0.38, 0.46, 0.18, 18));
-  const highBayLensGeo = trackGeo(new THREE.CircleGeometry(0.42, 18));
-  highBayLensGeo.rotateX(Math.PI / 2);
-  const highBayRodGeo = trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 1.6, 4));
-  const highBayInst = new THREE.InstancedMesh(highBayHousingGeo, matHighBayHousing, highBayCoords.length);
-  const highBayLensInst = new THREE.InstancedMesh(highBayLensGeo, matHighBayLed, highBayCoords.length);
-  const highBayRodInst = new THREE.InstancedMesh(highBayRodGeo, matHighBayHousing, highBayCoords.length);
   highBayCoords.forEach(([hx, hy], idx) => {
-    const wp = cadToWorld(hx, hy, 13.2);
+    const wp = cadToWorld(hx, hy, 13.5);
+    dummy.position.set(wp.x, 13.5, wp.z);
     dummy.rotation.set(0, 0, 0);
     dummy.scale.set(1, 1, 1);
-    dummy.position.set(wp.x, 13.2, wp.z);
     dummy.updateMatrix();
     highBayInst.setMatrixAt(idx, dummy.matrix);
-    dummy.position.set(wp.x, 13.105, wp.z);
-    dummy.updateMatrix();
-    highBayLensInst.setMatrixAt(idx, dummy.matrix);
-    dummy.position.set(wp.x, 14.1, wp.z);
-    dummy.updateMatrix();
-    highBayRodInst.setMatrixAt(idx, dummy.matrix);
   });
-  for (const inst of [highBayInst, highBayLensInst, highBayRodInst]) {
-    inst.instanceMatrix.needsUpdate = true;
-    inst.computeBoundingSphere();
-    trussGroup.add(inst);
-  }
+  highBayInst.instanceMatrix.needsUpdate = true;
+  highBayInst.computeBoundingSphere();
+  trussGroup.add(highBayInst);
 
   // 6 High-Density Wi-Fi 6E Access Point Masts (matches CAD AP-6E nodes)
   const wifiNodesCad: Array<[number, number]> = [
@@ -2253,21 +1953,11 @@ export function buildArenaScene(
     const wp = cadToWorld(wx, wy, 0.18);
     const mast = new THREE.Group();
     mast.position.set(wp.x, 0.18, wp.z);
-    // Tripod-mounted ceiling-style Wi-Fi 6E access point (white disc, status LED)
-    const pole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.035, 0.05, 4.6, 8)), matSteelTruss);
-    pole.position.y = 2.3;
-    const ap = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.15, 0.16, 0.045, 20)), matCounterWhite);
-    ap.position.y = 4.62;
-    const led = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.012, 6, 4)), matLedAccentBlue);
-    led.position.set(0, 4.6, 0.15);
-    for (let k = 0; k < 3; k++) {
-      const a = (k / 3) * Math.PI * 2;
-      const footLeg = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.015, 0.015, 0.9, 5)), matDarkSteel);
-      footLeg.position.set(Math.cos(a) * 0.3, 0.33, Math.sin(a) * 0.3);
-      footLeg.rotation.set(Math.sin(a) * 0.75, 0, -Math.cos(a) * 0.75);
-      mast.add(footLeg);
-    }
-    mast.add(pole, ap, led);
+    const pole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.12, 6.4, 8)), matDarkSteel);
+    pole.position.y = 3.2;
+    const beacon = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.28, 0.42, 10)), matLedAccentBlue);
+    beacon.position.y = 6.5;
+    mast.add(pole, beacon);
     root.add(mast);
   });
 
@@ -2293,7 +1983,7 @@ export function buildArenaScene(
     const bar = new THREE.Group();
     bar.position.set(wp.x, 0.19, wp.z);
     bar.rotation.y = rotY;
-    const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.0, 1.0, 1.4)), matCounterWhite);
+    const counter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.0, 1.0, 1.4)), matDarkSteel);
     counter.position.y = 0.5;
     for (const ux of [-1.1, 0, 1.1]) {
       const urn = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.2, 0.22, 0.58, 10)), matSteelTruss);
@@ -2387,7 +2077,6 @@ export function buildArenaScene(
   dgYard.position.set(dgPos.x, 0.04, dgPos.z);
   const dgPad = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(10.5, 0.2, 18.5)), matArenaConcrete);
   dgPad.position.y = 0.1;
-  dgPad.receiveShadow = true;
   dgYard.add(dgPad);
   const matDgBody = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.52, metalness: 0.42 })
@@ -2406,20 +2095,6 @@ export function buildArenaScene(
   // ---------------------------------------------------------------------------
   // 14. 25-LANE EXPRESS QR CHECK-IN PLAZAS (GATE A NORTH + GATE B SOUTH)
   // ---------------------------------------------------------------------------
-  const kioskPedestalGeo = trackGeo(new THREE.BoxGeometry(0.5, 1.1, 0.4));
-  const kioskScreenGeo = trackGeo(new THREE.BoxGeometry(0.46, 0.32, 0.03));
-  const kioskScannerGeo = trackGeo(new THREE.BoxGeometry(0.16, 0.02, 0.12));
-  const stanchionPostGeo = trackGeo(new THREE.CylinderGeometry(0.03, 0.03, 1.0, 8));
-  const stanchionBeltGeo = trackGeo(new THREE.BoxGeometry(0.02, 0.05, 1.8));
-  const kioskScreenMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x050607,
-      emissive: 0xffffff,
-      emissiveMap: textures.hologramBeaconSign,
-      emissiveIntensity: 0.7,
-      roughness: 0.25,
-    })
-  );
   const addCheckInArch = (
     cadX: number,
     cadY: number,
@@ -2433,10 +2108,8 @@ export function buildArenaScene(
 
     // Two gantry towers + overhead banner arch
     for (const sx of [-widthM / 2, widthM / 2]) {
-      const col = new THREE.Mesh(boxTruss(6.8, 0.52), matSteelTruss);
-      col.rotation.z = Math.PI / 2;
+      const col = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.9, 6.8, 1.1)), matDarkSteel);
       col.position.set(sx, 3.4, 0);
-      col.castShadow = !isSoftwareGl;
       grp.add(col);
     }
     const signMat = trackMat(
@@ -2456,29 +2129,16 @@ export function buildArenaScene(
     archBanner.position.set(0, 6.0, 0);
     grp.add(archBanner);
 
-    // Express QR kiosks: white pedestal, tilted touchscreen, scanner glow; belt stanchions form lanes
+    // Express QR Kiosk pods across lanes
     const step = (widthM - 3) / Math.max(1, lanes - 1);
     for (let l = 0; l < lanes; l++) {
       const kx = -widthM / 2 + 1.5 + l * step;
-      const pedestal = new THREE.Mesh(kioskPedestalGeo, matCounterWhite);
-      pedestal.position.set(kx, 0.55, 0);
-      pedestal.castShadow = !isSoftwareGl;
-      const screen = new THREE.Mesh(kioskScreenGeo, kioskScreenMat);
-      screen.position.set(kx, 1.16, 0.06);
-      screen.rotation.x = -0.5;
-      const scanner = new THREE.Mesh(kioskScannerGeo, matLedAccentTeal);
-      scanner.position.set(kx, 0.92, 0.2);
-      grp.add(pedestal, screen, scanner);
-      if (l < lanes - 1) {
-        for (const sz of [1.4, 3.2]) {
-          const post = new THREE.Mesh(stanchionPostGeo, matSteelTruss);
-          post.position.set(kx + step / 2, 0.5, sz * (cadY < 0 ? -1 : 1));
-          grp.add(post);
-        }
-        const belt = new THREE.Mesh(stanchionBeltGeo, matDarkSteel);
-        belt.position.set(kx + step / 2, 0.9, 2.3 * (cadY < 0 ? -1 : 1));
-        grp.add(belt);
-      }
+      const kiosk = new THREE.Mesh(
+        trackGeo(new THREE.BoxGeometry(0.65, 1.35, 0.7)),
+        l % 2 === 0 ? matLedAccentTeal : matDarkSteel
+      );
+      kiosk.position.set(kx, 0.68, 0);
+      grp.add(kiosk);
     }
     root.add(grp);
   };
@@ -2547,10 +2207,8 @@ export function buildArenaScene(
     [-72, 165, -0.03],
   ];
 
-  const busGroups: THREE.Group[] = [];
   busPositionsCad.forEach(([bx, by, rot]) => {
     const bus = new THREE.Group();
-    busGroups.push(bus);
     const wp = cadToWorld(bx, by, 0.02);
     bus.position.set(wp.x, 0.02, wp.z);
     bus.rotation.y = rot;
@@ -2661,7 +2319,6 @@ export function buildArenaScene(
   const matPlanter = trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.7 }));
   const matPalmLeaf = trackMat(new THREE.MeshStandardMaterial({ color: 0x2e7d32, roughness: 0.78 }));
 
-  const pottedPalmCrowns: THREE.Mesh[] = [];
   palmYs.forEach((py) => {
     const wp = cadToWorld(92, py, 0.19);
     const pot = new THREE.Mesh(planterGeo, matPlanter);
@@ -2669,7 +2326,6 @@ export function buildArenaScene(
     const crown = new THREE.Mesh(palmCrownGeo, matPalmLeaf);
     crown.position.set(wp.x, 2.2, wp.z);
     crown.rotation.x = Math.PI;
-    pottedPalmCrowns.push(crown);
     root.add(pot, crown);
   });
 
@@ -2681,54 +2337,38 @@ export function buildArenaScene(
   const matStreetLampGlow = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xfef3c7,
-      emissive: 0xffd9a0,
+      emissive: 0xfbbf24,
       emissiveIntensity: 0.75,
       roughness: 0.25,
     })
   );
-  // Galvanised tapered pole + outreach arm + flat LED lantern (lens facing down)
-  const lampPoleGeo = trackGeo(new THREE.CylinderGeometry(0.06, 0.12, 8.0, 8));
-  const lampArmGeo = trackGeo(new THREE.CylinderGeometry(0.04, 0.04, 1.6, 6));
-  lampArmGeo.rotateZ(Math.PI / 2);
-  const lampHeadGeo = trackGeo(new THREE.BoxGeometry(0.75, 0.12, 0.32));
-  const lampLensGeo = trackGeo(new THREE.PlaneGeometry(0.62, 0.24));
-  lampLensGeo.rotateX(Math.PI / 2);
-  const matLampPole = trackMat(new THREE.MeshStandardMaterial({ color: 0x8c9196, roughness: 0.5, metalness: 0.8 }));
-  const lampPoleInst = new THREE.InstancedMesh(lampPoleGeo, matLampPole, lampCoordsCad.length);
-  const lampArmInst = new THREE.InstancedMesh(lampArmGeo, matLampPole, lampCoordsCad.length);
-  const lampHeadInst = new THREE.InstancedMesh(lampHeadGeo, matLampPole, lampCoordsCad.length);
-  const lampLensInst = new THREE.InstancedMesh(lampLensGeo, matStreetLampGlow, lampCoordsCad.length);
-  const lampWorld: Array<{ x: number; z: number; ax: number; az: number }> = [];
+  const lampPoleInst = new THREE.InstancedMesh(
+    trackGeo(new THREE.CylinderGeometry(0.09, 0.14, 7.6, 6)),
+    matDarkSteel,
+    lampCoordsCad.length
+  );
+  const lampHeadInst = new THREE.InstancedMesh(
+    trackGeo(new THREE.SphereGeometry(0.32, 8, 6)),
+    matStreetLampGlow,
+    lampCoordsCad.length
+  );
   lampCoordsCad.forEach(([lx, ly], idx) => {
     const wp = cadToWorld(lx, ly, 0);
-    // West-side lamps reach over the bus lane (-X), south lamps reach over the avenue (+Z)
-    const westSide = lx < 0;
-    const yaw = westSide ? 0 : -Math.PI / 2;
-    const ax = westSide ? -0.75 : 0;
-    const az = westSide ? 0 : 0.75;
+    dummy.position.set(wp.x, 3.8, wp.z);
     dummy.rotation.set(0, 0, 0);
     dummy.scale.set(1, 1, 1);
-    dummy.position.set(wp.x, 4.0, wp.z);
     dummy.updateMatrix();
     lampPoleInst.setMatrixAt(idx, dummy.matrix);
-    dummy.rotation.set(0, yaw, 0);
-    dummy.position.set(wp.x + ax, 7.9, wp.z + az);
-    dummy.updateMatrix();
-    lampArmInst.setMatrixAt(idx, dummy.matrix);
-    dummy.position.set(wp.x + ax * 2, 7.92, wp.z + az * 2);
+
+    dummy.position.set(wp.x, 7.75, wp.z);
     dummy.updateMatrix();
     lampHeadInst.setMatrixAt(idx, dummy.matrix);
-    dummy.position.set(wp.x + ax * 2, 7.855, wp.z + az * 2);
-    dummy.updateMatrix();
-    lampLensInst.setMatrixAt(idx, dummy.matrix);
-    lampWorld.push({ x: wp.x + ax * 2, z: wp.z + az * 2, ax, az });
   });
-  for (const inst of [lampPoleInst, lampArmInst, lampHeadInst, lampLensInst]) {
-    inst.instanceMatrix.needsUpdate = true;
-    inst.computeBoundingSphere();
-    inst.castShadow = inst !== lampLensInst && !isSoftwareGl;
-    root.add(inst);
-  }
+  lampPoleInst.instanceMatrix.needsUpdate = true;
+  lampHeadInst.instanceMatrix.needsUpdate = true;
+  lampPoleInst.computeBoundingSphere();
+  lampHeadInst.computeBoundingSphere();
+  root.add(lampPoleInst, lampHeadInst);
 
   // Matching Chandigarh University Campus Academic Blocks framing the far west horizon
   const horizonBlocks: Array<{ cx: number; cy: number; w: number; d: number; h: number }> = [
@@ -3262,387 +2902,80 @@ export function buildArenaScene(
   let activeLightingMood: LightingMoodId = 'night-keynote';
   let activeSelectedTrackId: string | null = null;
 
-  // ---------------------------------------------------------------------------
-  // 17A. BAKED NIGHT LIGHT POOLS (high-bays, stage spill, gate canopies, street lamps, cabins)
-  // ---------------------------------------------------------------------------
-  const pools: LightPool[] = [];
-  highBayCoords.forEach(([hx, hy]) => {
-    const w = cadToWorld(hx, hy, 0);
-    pools.push({ x: w.x, z: w.z, radius: 10.5, color: 0xfff0dc, strength: 0.6 });
-  });
-  const spill = cadToWorld(120, 380, 0);
-  pools.push({ x: spill.x, z: spill.z, radius: 30, color: 0x7ee8da, strength: 0.32 });
-  pools.push({ x: spill.x - 6, z: spill.z + 6, radius: 18, color: 0x9ab8ff, strength: 0.22 });
-  lampWorld.forEach((l) => pools.push({ x: l.x, z: l.z, radius: 10, color: 0xffc27a, strength: 0.85 }));
-  for (const [gx, gy] of [[100, -14], [325, 566]] as Array<[number, number]>) {
-    const w = cadToWorld(gx, gy, 0);
-    pools.push({ x: w.x, z: w.z, radius: 16, color: 0xf3f7ff, strength: 0.55 });
-  }
-  for (const [cx, cy] of [[41, 520], [102, 533], [140, 533], [183, 527], [156, 316]] as Array<[number, number]>) {
-    const w = cadToWorld(cx, cy, 0);
-    pools.push({ x: w.x, z: w.z, radius: 9, color: 0xffd9a8, strength: 0.4 });
-  }
-  const lightPoolMap = createLightPoolMap(lightmapBounds, pools, 1024);
-  extraTextures.push(lightPoolMap);
-  const lightMappedMats: THREE.MeshStandardMaterial[] = [
-    matArenaConcrete,
-    matPromenadeStone,
-    matAsphalt,
-    matCampusGrass,
-    matPlazaPavers,
-    ...trackFloorMats.values(),
-  ];
-  lightMappedMats.forEach((m) => {
-    m.lightMap = lightPoolMap;
-    m.lightMapIntensity = 0;
-    m.needsUpdate = true;
-  });
-
-  // ---------------------------------------------------------------------------
-  // 17B. BLENDER ASSET SWAP: crowd, furniture, laptops, trees, palms, buses
-  // ---------------------------------------------------------------------------
-  const venueAssetGroup = new THREE.Group();
-  venueAssetGroup.name = 'VenueAssets';
-  root.add(venueAssetGroup);
-  let attachedLib: VenueAssetLibrary | null = null;
-
-  const hash01 = (i: number, salt: number) => {
-    let x = Math.imul((i + 1) ^ Math.imul(salt + 7, 0x27d4eb2d), 0x9e3779b1);
-    x = Math.imul(x ^ (x >>> 15), 0x85ebca6b);
-    x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
-    return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
-  };
-  const pick = <T,>(arr: T[], i: number, salt: number) => arr[Math.floor(hash01(i, salt) * arr.length) % arr.length];
-  const TOPS = [0x1b1d22, 0x23324a, 0x3b3f46, 0xe6e4df, 0x7a1f2b, 0x2f4f3a, 0xb8860b, 0x0f4c75, 0x4a4e69, 0x9a3b3b, 0x1f6f78, 0x5c5c5c, 0xd9d4c7, 0x14365e];
-  const BOTTOMS = [0x22324d, 0x1c2433, 0x2b2b2b, 0x4a5a72, 0x6b5b45, 0x3a3f47, 0x2d3e5c];
-  const SKINS = [0xc68e6a, 0xa8735a, 0x8d5a43, 0xd4a07f, 0x7a4b36, 0xb57b5c, 0xe0b090, 0x9c6a4e];
-  const SHOES = [0xf2f2f2, 0x1b1b1b, 0x7c7c7c, 0x8a5a3a, 0xe9e9e9];
-  const LAPTOPS = [0xc9ccd1, 0x6e7277, 0x2a2c30, 0xb8bcc2, 0x9da2a8];
-
-  const _m = new THREE.Matrix4();
-  const _p = new THREE.Vector3();
-  const _q = new THREE.Quaternion();
-  const _e = new THREE.Euler();
-  const _sc = new THREE.Vector3();
-  const mtx = (x: number, y: number, z: number, yaw: number, scale = 1) =>
-    _m.compose(_p.set(x, y, z), _q.setFromEuler(_e.set(0, yaw, 0)), _sc.set(scale, scale, scale)).clone();
-
-  const personColor = (topOverride?: (i: number) => number | undefined) =>
-    (part: string, i: number, out: THREE.Color) => {
-      if (part === 'top') out.setHex(topOverride?.(i) ?? pick(TOPS, i, 11));
-      else if (part === 'bottom') out.setHex(pick(BOTTOMS, i, 23));
-      else if (part === 'skin') out.setHex(pick(SKINS, i, 37));
-      else if (part === 'shoes') out.setHex(pick(SHOES, i, 41));
-    };
-
-  // Playable explorers get the articulated Blender body on their existing walk-cycle pivots
-  const upgradeExplorers = (lib: VenueAssetLibrary) => {
-    const parts = new Map(lib.parts('explorer').map((p) => [p.part, p]));
-    if (!parts.has('torso')) return;
-    const hip = { x: 0.095, y: 0.95 };
-    const shoulder = { x: 0.19, y: 1.44 };
-    const shifted = new Map<string, THREE.BufferGeometry>();
-    const geoAt = (part: string, dx: number, dy: number) => {
-      const key = `${part}:${dx}:${dy}`;
-      let g = shifted.get(key);
-      if (!g) {
-        g = trackGeo(parts.get(part)!.geometry.clone().translate(dx, dy, 0));
-        shifted.set(key, g);
-      }
-      return g;
-    };
-    explorerRigs.forEach((rig, id) => {
-      const idx = explorerAreas.findIndex((a) => a.id === id);
-      rig.bodyGroup.traverse((o) => {
-        if ((o as THREE.Mesh).isMesh) o.visible = false;
-      });
-      const tintClone = (part: string, hex: number) => {
-        const m = (parts.get(part)!.material as THREE.MeshStandardMaterial).clone();
-        m.color.setHex(hex);
-        return trackMat(m);
-      };
-      const hoodie = trackMat((parts.get('torso')!.material as THREE.MeshStandardMaterial).clone());
-      hoodie.color.set(rig.area.accentHex).multiplyScalar(0.8);
-      const pants = tintClone('hips', pick(BOTTOMS, idx, 23));
-      const skinMat = tintClone('head', pick(SKINS, idx + 3, 37));
-      const shoeMat = tintClone('shoeL', pick(SHOES, idx, 41));
-      const mesh = (part: string, mat: THREE.Material, parent: THREE.Object3D, dx = 0, dy = 0) => {
-        const m = new THREE.Mesh(dx || dy ? geoAt(part, dx, dy) : parts.get(part)!.geometry, mat);
-        m.castShadow = !isSoftwareGl;
-        parent.add(m);
-      };
-      mesh('torso', hoodie, rig.bodyGroup);
-      mesh('hips', pants, rig.bodyGroup);
-      mesh('head', skinMat, rig.bodyGroup);
-      mesh('hair', parts.get('hair')!.material, rig.bodyGroup);
-      mesh('pack', parts.get('pack')!.material, rig.bodyGroup);
-      rig.leftLegPivot.position.set(-hip.x, hip.y, 0);
-      rig.rightLegPivot.position.set(hip.x, hip.y, 0);
-      rig.leftArmPivot.position.set(-shoulder.x, shoulder.y, 0);
-      rig.rightArmPivot.position.set(shoulder.x, shoulder.y, 0);
-      mesh('legL', pants, rig.leftLegPivot, hip.x, -hip.y);
-      mesh('shoeL', shoeMat, rig.leftLegPivot, hip.x, -hip.y);
-      mesh('legR', pants, rig.rightLegPivot, -hip.x, -hip.y);
-      mesh('shoeR', shoeMat, rig.rightLegPivot, -hip.x, -hip.y);
-      mesh('armL', hoodie, rig.leftArmPivot, shoulder.x, -shoulder.y);
-      mesh('handL', skinMat, rig.leftArmPivot, shoulder.x, -shoulder.y);
-      mesh('armR', hoodie, rig.rightArmPivot, -shoulder.x, -shoulder.y);
-      mesh('handR', skinMat, rig.rightArmPivot, -shoulder.x, -shoulder.y);
-    });
-  };
-
-  const attachVenueAssets = (lib: VenueAssetLibrary) => {
-    if (attachedLib || isSoftwareGl) return;
-    attachedLib = lib;
-    const floorY = 0.18;
-    const tables: THREE.Matrix4[] = [];
-    const benches: THREE.Matrix4[] = [];
-    const chairs: THREE.Matrix4[] = [];
-    const seated: THREE.Matrix4[] = [];
-    const laptops: THREE.Matrix4[] = [];
-    const standing: THREE.Matrix4[] = [];
-    const standingTops: number[] = [];
-    const tabletHolders: THREE.Matrix4[] = [];
-    const tabletTops: number[] = [];
-    let seatIdx = 0;
-
-    circularPods.forEach((pod, pi) => {
-      tables.push(mtx(pod.x, floorY, pod.z, pod.rotationY));
-      for (let s = 0; s < 5; s++) {
-        seatIdx++;
-        const ang = pod.rotationY + (s / 5) * Math.PI * 2 + (hash01(seatIdx, 3) - 0.5) * 0.16;
-        const r = 1.36 + (hash01(seatIdx, 5) - 0.5) * 0.1;
-        const x = pod.x + Math.cos(ang) * r;
-        const z = pod.z + Math.sin(ang) * r;
-        const yawIn = Math.atan2(-Math.cos(ang), -Math.sin(ang)) + (hash01(seatIdx, 7) - 0.5) * 0.36;
-        chairs.push(mtx(x, floorY, z, yawIn));
-        // ~5% of builders are away from their seat (pitch practice, coffee, mentor queue)
-        if (hash01(seatIdx, 9) > 0.05) seated.push(mtx(x, floorY, z, yawIn));
-        const la = ang + (hash01(seatIdx, 13) - 0.5) * 0.05;
-        const lx = pod.x + Math.cos(la) * 0.8;
-        const lz = pod.z + Math.sin(la) * 0.8;
-        const yawOut = Math.atan2(Math.cos(la), Math.sin(la)) + (hash01(seatIdx, 17) - 0.5) * 0.25;
-        laptops.push(mtx(lx, floorY + 0.755, lz, yawOut));
-      }
-      // Occasional mentor / teammate standing at the table
-      if (hash01(pi, 19) > 0.86) {
-        const a = pod.rotationY + Math.PI / 5;
-        standing.push(mtx(pod.x + Math.cos(a) * 1.9, floorY, pod.z + Math.sin(a) * 1.9, Math.atan2(-Math.cos(a), -Math.sin(a))));
-        standingTops.push(pick(TOPS, pi, 29));
-      }
-    });
-
-    hardwareBenches.forEach((pod) => {
-      benches.push(mtx(pod.x, floorY, pod.z, 0));
-      const seats: Array<[number, number, number]> = [
-        [-0.55, -1.0, 0],
-        [0.55, -1.0, 0],
-        [-0.55, 1.0, Math.PI],
-        [0.55, 1.0, Math.PI],
-      ];
-      seats.forEach(([sx, sz, yaw]) => {
-        seatIdx++;
-        const jy = yaw + (hash01(seatIdx, 7) - 0.5) * 0.3;
-        chairs.push(mtx(pod.x + sx, floorY, pod.z + sz, jy));
-        seated.push(mtx(pod.x + sx, floorY, pod.z + sz, jy));
-        laptops.push(mtx(pod.x + sx, floorY + 0.77, pod.z + sz * 0.45, yaw + Math.PI + (hash01(seatIdx, 17) - 0.5) * 0.3));
-      });
-      standing.push(mtx(pod.x + 1.6, floorY, pod.z + 0.1, -Math.PI / 2));
-      standingTops.push(pick(TOPS, seatIdx, 31));
-    });
-
-    // Mentors (teal), judges/VCs (navy blazers) carry tablets; marshals wear hi-vis orange
-    roleFigures.forEach((fig) => {
-      const m = mtx(fig.x, 0.17, fig.z, fig.rotationY);
-      if (fig.role === 'marshal') {
-        standing.push(m);
-        standingTops.push(0xf26b1d);
-      } else {
-        tabletHolders.push(m);
-        tabletTops.push(fig.role === 'mentor' ? 0x149e92 : 0x1e2f5e);
-      }
-    });
-    queuePoints.forEach(([qx, qy], idx) => {
-      const wp = cadToWorld(qx, qy, 0);
-      const jitter = (hash01(idx, 43) - 0.5) * 0.9;
-      const m = mtx(wp.x + jitter, 0.06, wp.z + (hash01(idx, 47) - 0.5) * 0.8, (qy < 0 ? 0 : Math.PI) + (hash01(idx, 53) - 0.5) * 0.6);
-      if (idx % 3 === 0) {
-        tabletHolders.push(m);
-        tabletTops.push(pick(TOPS, idx + 500, 11));
-      } else {
-        standing.push(m);
-        standingTops.push(pick(TOPS, idx + 900, 11));
-      }
-    });
-
-    const white = (_part: string, _i: number, out: THREE.Color) => out.setRGB(1, 1, 1);
-    venueAssetGroup.add(instantiateAsset(lib, 'table', tables, null));
-    venueAssetGroup.add(instantiateAsset(lib, 'workbench', benches, null));
-    venueAssetGroup.add(instantiateAsset(lib, 'chair', chairs, white));
-    venueAssetGroup.add(instantiateAsset(lib, 'person_seated', seated, personColor()));
-    venueAssetGroup.add(
-      instantiateAsset(lib, 'laptop', laptops, (part, i, out) => {
-        if (part === 'body') out.setHex(pick(LAPTOPS, i, 59));
-      })
-    );
-    venueAssetGroup.add(instantiateAsset(lib, 'person_standing', standing, personColor((i) => standingTops[i])));
-    venueAssetGroup.add(instantiateAsset(lib, 'person_tablet', tabletHolders, personColor((i) => tabletTops[i])));
-
-    // Trees: Ashoka (columnar) lines the west boulevard, broad canopy trees fill the groves
-    const spreading: THREE.Matrix4[] = [];
-    const columnar: THREE.Matrix4[] = [];
-    treeCoords.forEach(([tx, ty, sc], i) => {
-      const wp = cadToWorld(tx, ty, 0);
-      const yaw = hash01(i, 61) * Math.PI * 2;
-      if (tx === -108) columnar.push(mtx(wp.x, -0.05, wp.z, yaw, 0.85 + sc * 0.2));
-      else spreading.push(mtx(wp.x, -0.05, wp.z, yaw, 0.72 + sc * 0.3));
-    });
-    const foliageTint = (salt: number) => (part: string, i: number, out: THREE.Color) => {
-      if (part !== 'leaves' && part !== 'fronds') return;
-      const a = hash01(i, salt);
-      const b = hash01(i, salt + 1);
-      out.setRGB(0.82 + 0.28 * a, 0.88 + 0.2 * b, 0.72 + 0.22 * a * b);
-    };
-    venueAssetGroup.add(instantiateAsset(lib, 'tree_spreading', spreading, foliageTint(71)));
-    venueAssetGroup.add(instantiateAsset(lib, 'tree_columnar', columnar, foliageTint(73)));
-
-    root.updateMatrixWorld(true);
-    const palms: THREE.Matrix4[] = [];
-    palmPlaceholders.forEach((g, i) => {
-      g.getWorldPosition(_p);
-      const s = g.getWorldScale(new THREE.Vector3()).x;
-      palms.push(mtx(_p.x, 0, _p.z, hash01(i, 79) * Math.PI * 2, s * 1.05));
-      g.visible = false;
-    });
-    pottedPalmCrowns.forEach((crown, i) => {
-      palms.push(mtx(crown.position.x, 1.0, crown.position.z, hash01(i, 83) * Math.PI * 2, 0.4));
-      crown.visible = false;
-    });
-    venueAssetGroup.add(instantiateAsset(lib, 'palm', palms, foliageTint(89)));
-
-    const buses: THREE.Matrix4[] = busGroups.map((b) => mtx(b.position.x, 0.02, b.position.z, b.rotation.y));
-    busGroups.forEach((b) => {
-      b.visible = false;
-    });
-    venueAssetGroup.add(instantiateAsset(lib, 'bus', buses, null));
-
-    upgradeExplorers(lib);
-
-    // Keynote speaker + VIP panel on the 45° stage
-    const panel = stagePeople.filter((p) => p.seated);
-    const speakers = stagePeople.filter((p) => !p.seated);
-    const worldOf = (o: THREE.Object3D) => o.matrixWorld.clone();
-    venueAssetGroup.add(
-      instantiateAsset(lib, 'person_seated', panel.map((p) => worldOf(p.anchor)), personColor((i) => panel[i].top))
-    );
-    venueAssetGroup.add(
-      instantiateAsset(lib, 'person_standing', speakers.map((p) => worldOf(p.anchor)), personColor((i) => speakers[i].top))
-    );
-    stagePeople.forEach((p) => p.parts.forEach((m) => (m.visible = false)));
-
-    // Retire the procedural placeholders
-    [
-      podTopInst,
-      podBaseInst,
-      benchInst,
-      torsoInst,
-      headInst,
-      laptopInst,
-      roleLegsInst,
-      roleTorsoInst,
-      roleHeadInst,
-      roleClipInst,
-      qTorsoInst,
-      qHeadInst,
-      trunkInst,
-      crownInstA,
-      crownInstB,
-    ].forEach((o) => {
-      o.visible = false;
-    });
-
-    applyLightingMood(activeLightingMood);
-    renderer.shadowMap.needsUpdate = true;
-  };
-
-  // ---------------------------------------------------------------------------
-  // 17C. LIGHTING MOODS
-  // ---------------------------------------------------------------------------
   const applyLightingMood = (moodId: LightingMoodId) => {
     activeLightingMood = moodId;
     const cfg = LIGHTING_MOODS[moodId];
+
+    // Update sky dome texture smoothly
+    const nextSky = createSkyGradientTexture(cfg.skyTopHex, cfg.skyHorizonHex);
+    extraTextures.push(nextSky);
+    skyMat.map = nextSky;
+    skyMat.needsUpdate = true;
+
+    scene.background = new THREE.Color(cfg.fogHex);
+    scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+
+    sunLight.color.setHex(cfg.sunColor);
+    sunLight.intensity = cfg.sunIntensity;
+    sunLight.position.set(cfg.sunPosition.x, cfg.sunPosition.y, cfg.sunPosition.z);
+
+    hemiLight.color.setHex(cfg.hemiSkyColor);
+    hemiLight.groundColor.setHex(cfg.hemiGroundColor);
+    hemiLight.intensity = cfg.hemiIntensity;
+
+    rimLight.color.setHex(cfg.rimColor);
+    rimLight.intensity = cfg.rimIntensity;
+
+    renderer.toneMappingExposure = cfg.exposure;
+    scene.environmentIntensity =
+      moodId === 'night-keynote' ? 0.24 : moodId === 'golden-hour' ? 0.82 : 1.0;
+    stageLedMat.emissiveIntensity = cfg.stageLedEmissive;
+    imagLedMat.emissiveIntensity = cfg.stageLedEmissive;
+
+    stageGlowLight.intensity = moodId === 'night-keynote' ? 32 : moodId === 'golden-hour' ? 16 : 6;
+    northWingLight.intensity = cfg.interiorLampIntensity * 16;
+    centralArenaLight.intensity = cfg.interiorLampIntensity * 20;
+    hardwareWingLight.intensity = cfg.interiorLampIntensity * 12;
+
+    matWarmInterior.emissiveIntensity = moodId === 'night-keynote' ? 1.15 : 0.38;
+    matLaptopGlow.emissiveIntensity = moodId === 'night-keynote' ? 1.4 : 0.65;
+    matHighBayLed.emissiveIntensity =
+      moodId === 'night-keynote' ? 1.85 : moodId === 'golden-hour' ? 0.95 : 0.35;
+    matStreetLampGlow.emissiveIntensity =
+      moodId === 'night-keynote' ? 1.9 : moodId === 'golden-hour' ? 0.85 : 0.2;
+
+    // Chandigarh University Academic Block A3 architectural facade & rooftop illumination
     const isNight = moodId === 'night-keynote';
     const isGolden = moodId === 'golden-hour';
-
-    sunLight.color.setHex(isNight ? 0x9db4e0 : cfg.sunColor);
-    sunLight.intensity = isNight ? 0.32 : isGolden ? 3.1 : 3.4;
-    sunLight.position.set(cfg.sunPosition.x, cfg.sunPosition.y, cfg.sunPosition.z).add(sunLight.target.position);
-    skyEnv.applyMood(moodId, new THREE.Vector3(cfg.sunPosition.x, cfg.sunPosition.y, cfg.sunPosition.z));
-
-    hemiLight.color.setHex(isNight ? 0x22324e : cfg.hemiSkyColor);
-    hemiLight.groundColor.setHex(isNight ? 0x0c0e12 : cfg.hemiGroundColor);
-    hemiLight.intensity = isNight ? 0.12 : isGolden ? 0.32 : 0.38;
-
-    rimLight.color.setHex(isNight ? 0x6a86b8 : isGolden ? 0x9cc3ec : 0xdcecff);
-    rimLight.intensity = isNight ? 0.1 : isGolden ? 0.35 : 0.3;
-
-    renderer.toneMappingExposure = isNight ? 1.3 : isGolden ? 1.0 : 0.92;
-    stageLedMat.emissiveIntensity = isNight ? 0.62 : isGolden ? 0.8 : 1.0;
-    imagLedMat.emissiveIntensity = stageLedMat.emissiveIntensity;
-
-    stageGlowLight.intensity = isNight ? 20 : isGolden ? 8 : 3;
-    stageKey.intensity = isNight ? 420 : isGolden ? 160 : 60;
-    interiorLights.forEach((l) => {
-      l.intensity = (isNight ? 9 : isGolden ? 2.2 : 1.2) * (l.userData.weight as number);
-    });
-
-    lightMappedMats.forEach((m) => {
-      m.lightMapIntensity = isNight ? 2.6 : isGolden ? 0.35 : 0;
-    });
-
-    matWarmInterior.emissiveIntensity = isNight ? 0.32 : 0.08;
-    matLaptopGlow.emissiveIntensity = isNight ? 1.4 : 0.65;
-    matHighBayLed.emissiveIntensity = isNight ? 6 : isGolden ? 3 : 1.2;
-    matStreetLampGlow.emissiveIntensity = isNight ? 8 : isGolden ? 2.5 : 0;
-    matFixtureLens.emissiveIntensity = isNight ? 6 : isGolden ? 2 : 0.4;
-    // At night the PVC canopy glows from the hall lighting transmitted through it
-    matRoofMembrane.emissiveIntensity = isNight ? 0.1 : 0;
-    matRoofMembrane.opacity = isNight ? 0.24 : 0.34;
-
-    // Chandigarh University Academic Block A3: lit rooms at night, reflective glass by day
-    facadeMaps.forEach(({ mat }) => {
-      mat.emissiveIntensity = isNight ? 1.35 : isGolden ? 0.22 : 0;
-    });
-    matCuConcreteWhite.emissiveIntensity = isNight ? 0.02 : 0;
-    matCuRoofSign.emissiveIntensity = isNight ? 1.6 : isGolden ? 0.7 : 0.3;
+    matCuConcreteWhite.emissiveIntensity = isNight ? 0.22 : isGolden ? 0.06 : 0.02;
+    matCuA3Front.emissiveIntensity = isNight ? 0.42 : isGolden ? 0.14 : 0.04;
+    matCuA3Side.emissiveIntensity = isNight ? 0.42 : isGolden ? 0.14 : 0.04;
+    matCuA3Overhang.emissiveIntensity = isNight ? 0.42 : isGolden ? 0.14 : 0.04;
+    matBuildingWall.emissiveIntensity = isNight ? 0.34 : isGolden ? 0.1 : 0.03;
+    matCuRoofSign.emissiveIntensity = isNight ? 1.25 : isGolden ? 0.55 : 0.22;
     matCuA3Plaque.emissiveIntensity = isNight ? 0.9 : isGolden ? 0.36 : 0.12;
-    matCuMural.emissiveIntensity = isNight ? 0.25 : 0;
-    matCuCafeSign.emissiveIntensity = isNight ? 1.2 : isGolden ? 0.4 : 0.1;
-    matCuLobbyGlow.emissiveIntensity = isNight ? 1.6 : isGolden ? 0.6 : 0.2;
-
-    if (attachedLib) {
-      attachedLib.emissive.laptopScreen.emissiveIntensity = isNight ? 1.6 : 0.9;
-      attachedLib.emissive.busHeadlights.emissiveIntensity = isNight ? 3 : 0.2;
-      attachedLib.emissive.busTaillights.emissiveIntensity = isNight ? 1.5 : 0.1;
-    }
+    matCuMural.emissiveIntensity = isNight ? 0.38 : isGolden ? 0.14 : 0.04;
+    matCuCafeSign.emissiveIntensity = isNight ? 0.85 : isGolden ? 0.32 : 0.1;
+    matCuLobbyGlow.emissiveIntensity = isNight ? 0.95 : isGolden ? 0.45 : 0.15;
 
     stageBeamMats.forEach((m) => {
-      m.uniforms.intensity.value = isNight ? 0.2 : isGolden ? 0.05 : 0.02;
+      m.opacity = cfg.stageBeamOpacity;
     });
 
-    trackGantryMats.forEach((m, id) => {
-      m.emissiveIntensity =
-        activeSelectedTrackId === id ? cfg.gantryEmissive + 0.55 : cfg.gantryEmissive;
-    });
-    renderer.shadowMap.needsUpdate = true;
+    trackGantriesAndHighlight: {
+      trackGantryMats.forEach((m, id) => {
+        m.emissiveIntensity =
+          activeSelectedTrackId === id ? cfg.gantryEmissive + 0.55 : cfg.gantryEmissive;
+      });
+      break trackGantriesAndHighlight;
+    }
   };
 
   const applyRoofMode = (roofMode: RoofModeId) => {
-    renderer.shadowMap.needsUpdate = true;
     if (roofMode === 'translucent') {
       trussGroup.visible = true;
       roofMembraneGroup.visible = true;
-      matRoofMembrane.opacity = activeLightingMood === 'night-keynote' ? 0.24 : 0.34;
+      matRoofMembrane.opacity = 0.44;
     } else if (roofMode === 'truss-only') {
       trussGroup.visible = true;
       roofMembraneGroup.visible = false;
@@ -3674,10 +3007,11 @@ export function buildArenaScene(
       mat.emissiveIntensity = id === trackId ? 1.65 : 0.42;
     });
     trackFloorMats.forEach((mat, id) => {
-      const base = mat.userData.baseColor as THREE.Color;
-      if (!trackId || id === trackId) mat.color.copy(base);
-      else mat.color.copy(base).multiplyScalar(0.55);
-      mat.emissiveIntensity = trackId && id === trackId ? 0.06 : 0;
+      if (!trackId) {
+        mat.opacity = 0.72;
+      } else {
+        mat.opacity = id === trackId ? 0.92 : 0.36;
+      }
     });
     trackGantryMats.forEach((mat, id) => {
       mat.emissiveIntensity = id === trackId ? cfg.gantryEmissive + 0.55 : cfg.gantryEmissive;
@@ -3702,23 +3036,13 @@ export function buildArenaScene(
     setActiveExplorerArea,
     setExplorerVisibility,
     updateHologramState,
-    attachVenueAssets,
-    setShadowMapSize: (size: number) => {
-      if (isSoftwareGl || sunLight.shadow.mapSize.x === size) return;
-      sunLight.shadow.mapSize.set(size, size);
-      sunLight.shadow.map?.dispose();
-      sunLight.shadow.map = null;
-      renderer.shadowMap.needsUpdate = true;
-    },
     dispose: () => {
       scene.remove(root);
-      skyEnv.dispose();
-      scene.remove(hemiLight, sunLight, sunLight.target, rimLight, stageGlowLight, stageKey, stageKey.target);
-      interiorLights.forEach((l) => scene.remove(l, l.target));
+      scene.remove(skyDome);
+      scene.remove(hemiLight, sunLight, rimLight, stageGlowLight, northWingLight, centralArenaLight, hardwareWingLight);
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
       extraTextures.forEach((t) => t.dispose());
-      loadedTextures.forEach((t) => t.dispose());
     },
   };
 }

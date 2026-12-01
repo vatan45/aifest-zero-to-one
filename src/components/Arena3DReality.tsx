@@ -66,14 +66,6 @@ import {
 } from '../scene3d/explorerAreas';
 import { createProceduralTexturePack } from '../scene3d/proceduralTextures';
 import { ArenaSceneHandles, buildArenaScene } from '../scene3d/buildArenaScene';
-import {
-  RENDER_QUALITY_OPTIONS,
-  RenderPipeline,
-  RenderQualityId,
-  createRenderPipeline,
-  detectDefaultQuality,
-} from '../scene3d/renderPipeline';
-import { VenueAssetLibrary, loadVenueAssets } from '../scene3d/venueAssets';
 
 interface Arena3DRealityProps {
   standalone?: boolean;
@@ -127,11 +119,6 @@ export default function Arena3DReality({
   const [standingYawDeg, setStandingYawDeg] = useState<number>(235);
   const [standingSpotLabel, setStandingSpotLabel] = useState<string | null>(null);
   const [lightingMood, setLightingMood] = useState<LightingMoodId>('night-keynote');
-  const [renderQuality, setRenderQuality] = useState<RenderQualityId>(() => detectDefaultQuality());
-  const [assetsReady, setAssetsReady] = useState(false);
-  const [softwareGl, setSoftwareGl] = useState(false);
-  const renderQualityRef = useRef<RenderQualityId>(renderQuality);
-  renderQualityRef.current = renderQuality;
   const [roofMode, setRoofMode] = useState<RoofModeId>('translucent');
   const [overlayMode, setOverlayMode] = useState<OverlayModeId>('tracks');
   const [autoOrbit, setAutoOrbit] = useState(false);
@@ -171,8 +158,6 @@ export default function Arena3DReality({
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
     handles: ArenaSceneHandles;
-    pipeline: RenderPipeline | null;
-    renderFrame: () => void;
     isSoftwareGl: boolean;
     requestRender: () => void;
     applyControlsPerspective: (mode: ExtendedViewMode) => void;
@@ -364,17 +349,8 @@ export default function Arena3DReality({
     const api = sceneApiRef.current;
     if (!api) return;
     api.handles.applyLightingMood(lightingMood);
-    api.pipeline?.setMood(lightingMood);
     api.requestRender();
   }, [lightingMood]);
-
-  useEffect(() => {
-    const api = sceneApiRef.current;
-    if (!api?.pipeline) return;
-    api.pipeline.setQuality(renderQuality);
-    api.handles.setShadowMapSize(api.pipeline.shadowMapSize());
-    api.requestRender();
-  }, [renderQuality]);
 
   useEffect(() => {
     const api = sceneApiRef.current;
@@ -402,12 +378,10 @@ export default function Arena3DReality({
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareWebGL();
-    setSoftwareGl(isSoftwareGl);
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
-        // MSAA happens inside the HDR post-processing targets (see renderPipeline.ts)
-        antialias: false,
+        antialias: !isSoftwareGl,
         powerPreference: 'high-performance',
         preserveDrawingBuffer: isSoftwareGl,
       });
@@ -417,8 +391,8 @@ export default function Arena3DReality({
     }
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.AgXToneMapping;
-    renderer.toneMappingExposure = 1.0;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -472,24 +446,7 @@ export default function Arena3DReality({
       summary.totalShowUp,
       maxAniso
     );
-    // Async resources (PBR textures, HDRIs, Blender assets) trigger an on-demand re-render
-    let asyncRerender: () => void = () => {};
-    const handles = buildArenaScene(scene, renderer, tracksRef.current, textures, isSoftwareGl, {
-      onAsyncChange: () => asyncRerender(),
-    });
-
-    // Cinematic HDR post-processing (GTAO, bloom, AgX, lens grade). Software GL keeps direct rendering.
-    const pipeline: RenderPipeline | null = isSoftwareGl
-      ? null
-      : createRenderPipeline(renderer, scene, camera, renderQualityRef.current, 'night-keynote');
-    if (pipeline) {
-      pipeline.setSize(initialW, initialH);
-      handles.setShadowMapSize(pipeline.shadowMapSize());
-    }
-    const renderFrame = () => {
-      if (pipeline) pipeline.render();
-      else renderer.render(scene, camera);
-    };
+    const handles = buildArenaScene(scene, renderer, tracksRef.current, textures, isSoftwareGl);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -763,7 +720,7 @@ export default function Arena3DReality({
           needsFollowupFrame = true;
         }
 
-        renderFrame();
+        renderer.render(scene, camera);
 
         const done = () => {
           renderBusy = false;
@@ -833,7 +790,7 @@ export default function Arena3DReality({
         camera.fov = goalFov;
         camera.updateProjectionMatrix();
         controls.update();
-        renderFrame();
+        renderer.render(scene, camera);
         return;
       }
       transitionActive = true;
@@ -1028,7 +985,7 @@ export default function Arena3DReality({
         camera.fov = goalFov;
         camera.updateProjectionMatrix();
         controls.update();
-        renderFrame();
+        renderer.render(scene, camera);
         return;
       }
       transitionActive = true;
@@ -1050,8 +1007,6 @@ export default function Arena3DReality({
       camera,
       controls,
       handles,
-      pipeline,
-      renderFrame,
       isSoftwareGl,
       requestRender,
       applyControlsPerspective,
@@ -1290,10 +1245,9 @@ export default function Arena3DReality({
       const h = Math.max(container.clientHeight, 320);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      if (pipeline) pipeline.setSize(w, h);
-      else renderer.setSize(w, h);
+      renderer.setSize(w, h);
       if (isSoftwareGl) {
-        renderFrame();
+        renderer.render(scene, camera);
       } else {
         requestRender();
       }
@@ -1313,30 +1267,8 @@ export default function Arena3DReality({
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     // Paint initial frame immediately so first render is never blank on mount
-    asyncRerender = () => {
-      if (isSoftwareGl) renderFrame();
-      else requestRender();
-    };
-    renderFrame();
+    renderer.render(scene, camera);
     container.setAttribute('data-scene-ready', 'true');
-
-    // Stream in the Blender-built crowd, furniture, trees and buses (hardware GPUs only)
-    let venueLib: VenueAssetLibrary | null = null;
-    if (!isSoftwareGl) {
-      void loadVenueAssets(maxAniso).then((lib) => {
-        if (disposed) {
-          lib?.dispose();
-          return;
-        }
-        if (!lib) return;
-        venueLib = lib;
-        handles.attachVenueAssets(lib);
-        renderer.compile(scene, camera);
-        setAssetsReady(true);
-        container.setAttribute('data-assets-ready', 'true');
-        requestRender();
-      });
-    }
 
     return () => {
       disposed = true;
@@ -1353,8 +1285,6 @@ export default function Arena3DReality({
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
       handles.dispose();
-      venueLib?.dispose();
-      pipeline?.dispose();
       textures.dispose();
       envTarget.dispose();
       renderer.dispose();
@@ -1366,7 +1296,7 @@ export default function Arena3DReality({
     const api = sceneApiRef.current;
     if (!api) return;
     // Render synchronously immediately prior to reading drawing buffer
-    api.renderFrame();
+    api.renderer.render(api.scene, api.camera);
     const dataUrl = api.renderer.domElement.toDataURL('image/png');
     const link = document.createElement('a');
     const tag = focusedTrackId ? `Track_${focusedTrackId}` : activePresetId;
@@ -1437,7 +1367,6 @@ export default function Arena3DReality({
       data-standing-yaw={Math.round(standingYawDeg)}
       data-camera-preset={activePresetId}
       data-lighting-mood={lightingMood}
-      data-render-quality={renderQuality}
       data-roof-mode={roofMode}
       data-overlay-mode={overlayMode}
       data-selected-track={focusedTrackId ?? 'all'}
@@ -1454,16 +1383,6 @@ export default function Arena3DReality({
         data-testid="arena-3d-canvas-host"
         className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing"
       />
-
-      {/* Photoreal asset streaming indicator (crowd, furniture, foliage, vehicles) */}
-      {!assetsReady && !webglError && !softwareGl && (
-        <div
-          role="status"
-          className="pointer-events-none absolute left-1/2 top-16 z-10 -translate-x-1/2 rounded-full border border-white/12 bg-[#0B1219]/80 px-3 py-1 text-[11px] font-mono text-slate-300 backdrop-blur"
-        >
-          Loading photoreal crowd &amp; foliage…
-        </div>
-      )}
 
       {/* Graceful Fallback if WebGL is unavailable */}
       {webglError && (
@@ -2124,28 +2043,6 @@ export default function Arena3DReality({
                   </button>
                 ))}
               </div>
-
-              {!softwareGl && (
-                <div className="flex items-center gap-1" role="group" aria-label="Render quality">
-                  <span className="text-[10px] font-mono text-slate-400">Render:</span>
-                  {RENDER_QUALITY_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      title={opt.hint}
-                      aria-pressed={renderQuality === opt.id}
-                      onClick={() => setRenderQuality(opt.id)}
-                      className={`px-2 py-1 text-[11px] font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        renderQuality === opt.id
-                          ? 'bg-white text-[#0F172A] border-white'
-                          : 'bg-[#141F2B] text-slate-200 border-white/12 hover:border-white/35'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              )}
 
               <div className="flex items-center gap-1">
                 <span className="text-[10px] font-mono text-slate-400">Roof:</span>
